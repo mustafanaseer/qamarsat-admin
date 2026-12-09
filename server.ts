@@ -43,11 +43,32 @@ function resolveDataFile(filename: string): string {
 const PUBLISHED_MANIFEST_PATH = resolveDataFile('qamar-sat-published.json');
 const PROTECTED_CREDS_PATH = resolveDataFile('qamar-sat-credentials.enc.json');
 
-// AES-256-GCM key derived from QAMAR_CONFIG_SECRET env var, or ephemeral 32-byte key in memory
-const configuredSecret = (process.env.QAMAR_CONFIG_SECRET || '').trim();
-const CREDENTIAL_ENCRYPTION_KEY: Buffer = configuredSecret
-  ? crypto.createHash('sha256').update(configuredSecret).digest()
-  : crypto.randomBytes(32);
+// AES-256-GCM encryption key initialization (Environment variable or auto-persisted local key)
+const KEY_FILE_PATH = resolveDataFile('qamar-secret.key');
+function loadOrGenerateEncryptionKey(): Buffer {
+  const configuredSecret = (process.env.QAMAR_CONFIG_SECRET || '').trim();
+  if (configuredSecret) {
+    return crypto.createHash('sha256').update(configuredSecret).digest();
+  }
+  try {
+    if (!fs.existsSync(PUBLISHED_DATA_DIR)) {
+      fs.mkdirSync(PUBLISHED_DATA_DIR, { recursive: true });
+    }
+    if (fs.existsSync(KEY_FILE_PATH)) {
+      const existingKeyHex = fs.readFileSync(KEY_FILE_PATH, 'utf-8').trim();
+      if (existingKeyHex.length === 64) {
+        return Buffer.from(existingKeyHex, 'hex');
+      }
+    }
+    const newKey = crypto.randomBytes(32);
+    fs.writeFileSync(KEY_FILE_PATH, newKey.toString('hex'), { mode: 0o600 });
+    return newKey;
+  } catch {
+    return crypto.randomBytes(32);
+  }
+}
+
+const CREDENTIAL_ENCRYPTION_KEY: Buffer = loadOrGenerateEncryptionKey();
 
 interface EncryptedCredentialsEnvelope {
   app: 'qamar_sat_encrypted_credentials';
@@ -353,7 +374,7 @@ async function startServer() {
     res.json({
       ok: true,
       firebaseConfigured: Boolean(projectId),
-      persistentEncryptionKey: Boolean(configuredSecret),
+      persistentEncryptionKey: Boolean((process.env.QAMAR_CONFIG_SECRET || '').trim() || fs.existsSync(KEY_FILE_PATH)),
     });
   });
 

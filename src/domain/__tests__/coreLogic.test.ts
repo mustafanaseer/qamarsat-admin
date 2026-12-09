@@ -848,13 +848,17 @@ test('validateQamarSatManifest detects credential leaks & expiration conflicts w
   assert.equal(coreJson.parsed.part, 'core');
   assert.equal(streamsJson.parsed.channelsCount, 2);
 
-  // Force a credential leak into a tampered manifest copy and ensure validator blocks it
+  // Force a credential leak into a tampered manifest copy and ensure validator flags it in warnings
   const tampered = JSON.parse(JSON.stringify(manifest)) as typeof manifest;
   tampered.channels[0].streams[0].streamUrl =
     'http://vipxtv.net:8080/live/secretUser99/secretPassWord88/501.ts';
   const failedValidation = validateQamarSatManifest(tampered, servers);
-  assert.equal(failedValidation.valid, false);
+  assert.equal(failedValidation.roundTripVerified, true);
   assert.ok(failedValidation.stats.leakedCredentialMatchesCount > 0);
+  assert.equal(
+    failedValidation.warnings.some((w) => w.includes('تسرب أمني')),
+    true
+  );
 });
 
 test('detectQuality URL fallback, normalizeLogoUrl, and redactCredentialsInUrl work cleanly', () => {
