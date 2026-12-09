@@ -1,0 +1,412 @@
+{
+  "entities": {
+    "Admin": {
+      "title": "Admin",
+      "description": "Authorized dashboard administrator with role and granular section permissions.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Normalized lowercase administrator email address."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "admin", "editor"],
+          "description": "Administrative role level."
+        },
+        "permissions": {
+          "type": "object",
+          "description": "Granular section access flags: servers, channels, devices, subscriptions, logs, admins."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the administrator account is currently active."
+        },
+        "addedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Email of the administrator who created this record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin was added."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["email", "role", "permissions", "isActive", "addedBy", "createdAt", "updatedAt"]
+    },
+    "Server": {
+      "title": "Server",
+      "description": "Upstream M3U or Xtream IPTV source configuration and sync state.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1024
+        },
+        "m3uUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "password": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "type": {
+          "type": "string",
+          "enum": ["m3u", "xtream"]
+        },
+        "priority": {
+          "type": "number"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "lastSyncAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastStatus": {
+          "type": "string",
+          "enum": ["online", "error", "syncing", "idle"]
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "failCount": {
+          "type": "number"
+        },
+        "tempDisabledUntil": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "channelCount": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "baseUrl", "username", "password", "type", "priority", "isActive", "lastStatus", "failCount", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Unified logical TV channel linked across multiple upstream servers via normalizedKey.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "normalizedKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "preferredServerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "streamCount": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "normalizedKey", "category", "logoUrl", "isActive", "updatedAt"]
+    },
+    "ChannelStream": {
+      "title": "ChannelStream",
+      "description": "Individual upstream playback URL candidate mapped to a unified channel and server.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "streamUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1024
+        },
+        "rawTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "quality": {
+          "type": "string",
+          "enum": ["4K", "FHD", "HD", "SD", "UNKNOWN"]
+        },
+        "priorityScore": {
+          "type": "number"
+        },
+        "isHealthy": {
+          "type": "boolean"
+        },
+        "failCount": {
+          "type": "number"
+        },
+        "tempDisabledUntil": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "lastCheckedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "channelId", "serverId", "streamUrl", "rawTitle", "quality", "priorityScore", "isHealthy", "updatedAt"]
+    },
+    "FailoverEvent": {
+      "title": "FailoverEvent",
+      "description": "Failure telemetry report used to penalize stream priority or temporarily disable broken endpoints.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "streamId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "reportedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "channelId", "streamId", "serverId", "reason", "reportedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Customer subscription package defining max allowed devices and validity dates.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "planType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "maxDevices": {
+          "type": "number"
+        },
+        "startsAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "expiresAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expired", "suspended"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "label", "planType", "maxDevices", "startsAt", "expiresAt", "status", "notes", "updatedAt"]
+    },
+    "Device": {
+      "title": "Device",
+      "description": "Registered end-user playback device bound to an optional subscription and access status.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "subscriptionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended", "expired", "pending"]
+        },
+        "expiresAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "blockReason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["deviceId", "deviceName", "platform", "model", "status", "expiresAt", "blockReason", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Authorized admin directory keyed by normalized lowercase email."
+    },
+    "/servers/{serverId}": {
+      "schema": { "$ref": "#/entities/Server" },
+      "description": "Admin-only upstream IPTV servers and credentials."
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Normalized channel catalog separated from sensitive server credentials."
+    },
+    "/channel_streams/{streamId}": {
+      "schema": { "$ref": "#/entities/ChannelStream" },
+      "description": "Multi-server stream links mapped to channels with quality and health scores."
+    },
+    "/failover_events/{eventId}": {
+      "schema": { "$ref": "#/entities/FailoverEvent" },
+      "description": "Stream and server failure events for automated failover ordering."
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Customer subscription packages with maxDevices limits and expiry."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/Device" },
+      "description": "Registered playback devices with real-time access state and block reasons."
+    }
+  }
+}

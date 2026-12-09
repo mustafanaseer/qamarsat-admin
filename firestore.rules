@@ -1,0 +1,408 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Helper Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email is string;
+    }
+
+    function currentEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailDocId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 160 && id == id.lower() && id.matches('^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$');
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedUser() && currentEmail() == 'mustafanaseer5@gmail.com';
+    }
+
+    function adminPath(emailKey) {
+      return /databases/$(database)/documents/admins/$(emailKey);
+    }
+
+    function hasAdminDoc() {
+      return isVerifiedUser() && exists(adminPath(currentEmail()));
+    }
+
+    function getAdminData() {
+      return get(adminPath(currentEmail())).data;
+    }
+
+    function hasPerm(permKey) {
+      return isSuperAdmin() || (
+        hasAdminDoc() &&
+        getAdminData().isActive == true &&
+        getAdminData().permissions[permKey] == true
+      );
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidPermissionsMap(perms) {
+      return perms is map &&
+        perms.keys().hasAll(['servers', 'channels', 'devices', 'subscriptions', 'logs', 'admins']) &&
+        perms.keys().hasOnly(['servers', 'channels', 'devices', 'subscriptions', 'logs', 'admins']) &&
+        perms.servers is bool &&
+        perms.channels is bool &&
+        perms.devices is bool &&
+        perms.subscriptions is bool &&
+        perms.logs is bool &&
+        perms.admins is bool;
+    }
+
+    function isValidAdmin(data, adminId) {
+      return data.keys().hasAll(['email', 'role', 'permissions', 'isActive', 'addedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'role', 'permissions', 'isActive', 'addedBy', 'createdAt', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.email == adminId &&
+        data.role in ['super_admin', 'admin', 'editor'] &&
+        isValidPermissionsMap(data.permissions) &&
+        data.isActive is bool &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 160 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidServer(data, serverId) {
+      return data.keys().hasAll(['id', 'name', 'baseUrl', 'username', 'password', 'type', 'priority', 'isActive', 'lastStatus', 'failCount', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'baseUrl', 'm3uUrl', 'username', 'password', 'type', 'priority', 'isActive', 'lastSyncAt', 'lastStatus', 'lastError', 'failCount', 'tempDisabledUntil', 'channelCount', 'updatedAt']) &&
+        data.id is string && data.id == serverId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.baseUrl is string && data.baseUrl.size() >= 8 && data.baseUrl.size() <= 1024 &&
+        isOptionalString(data, 'm3uUrl', 1024) &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 128 &&
+        data.password is string && data.password.size() >= 1 && data.password.size() <= 128 &&
+        data.type in ['m3u', 'xtream'] &&
+        data.priority is int && data.priority >= 1 && data.priority <= 1000 &&
+        data.isActive is bool &&
+        isOptionalString(data, 'lastSyncAt', 64) &&
+        data.lastStatus in ['online', 'error', 'syncing', 'idle'] &&
+        isOptionalString(data, 'lastError', 500) &&
+        data.failCount is int && data.failCount >= 0 && data.failCount <= 100000 &&
+        isOptionalString(data, 'tempDisabledUntil', 64) &&
+        (!('channelCount' in data) || (data.channelCount is int && data.channelCount >= 0 && data.channelCount <= 500000)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannel(data, channelId) {
+      return data.keys().hasAll(['id', 'name', 'normalizedKey', 'category', 'logoUrl', 'isActive', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'normalizedKey', 'category', 'logoUrl', 'preferredServerId', 'isActive', 'streamCount', 'updatedAt']) &&
+        data.id is string && data.id == channelId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.normalizedKey is string && data.normalizedKey.size() >= 1 && data.normalizedKey.size() <= 160 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        data.logoUrl is string && data.logoUrl.size() <= 1024 &&
+        isOptionalString(data, 'preferredServerId', 128) &&
+        data.isActive is bool &&
+        (!('streamCount' in data) || (data.streamCount is int && data.streamCount >= 0 && data.streamCount <= 1000)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelStream(data, streamId) {
+      return data.keys().hasAll(['id', 'channelId', 'serverId', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'channelId', 'serverId', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy', 'failCount', 'tempDisabledUntil', 'lastError', 'lastCheckedAt', 'updatedAt']) &&
+        data.id is string && data.id == streamId &&
+        isValidId(data.channelId) &&
+        isValidId(data.serverId) &&
+        data.streamUrl is string && data.streamUrl.size() >= 8 && data.streamUrl.size() <= 1024 &&
+        data.rawTitle is string && data.rawTitle.size() >= 1 && data.rawTitle.size() <= 200 &&
+        data.quality in ['4K', 'FHD', 'HD', 'SD', 'UNKNOWN'] &&
+        data.priorityScore is int && data.priorityScore >= 0 && data.priorityScore <= 1000 &&
+        data.isHealthy is bool &&
+        (!('failCount' in data) || (data.failCount is int && data.failCount >= 0 && data.failCount <= 100000)) &&
+        isOptionalString(data, 'tempDisabledUntil', 64) &&
+        isOptionalString(data, 'lastError', 500) &&
+        isOptionalString(data, 'lastCheckedAt', 64) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFailoverEvent(data, eventId) {
+      return data.keys().hasAll(['id', 'channelId', 'streamId', 'serverId', 'reason', 'reportedAt']) &&
+        data.keys().hasOnly(['id', 'channelId', 'streamId', 'serverId', 'reason', 'reportedAt']) &&
+        data.id is string && data.id == eventId &&
+        isValidId(data.channelId) &&
+        isValidId(data.streamId) &&
+        isValidId(data.serverId) &&
+        data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 500 &&
+        data.reportedAt is timestamp;
+    }
+
+    function isValidSubscription(data, subscriptionId) {
+      return data.keys().hasAll(['id', 'label', 'planType', 'maxDevices', 'startsAt', 'expiresAt', 'status', 'notes', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'label', 'planType', 'maxDevices', 'startsAt', 'expiresAt', 'status', 'notes', 'updatedAt']) &&
+        data.id is string && data.id == subscriptionId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 160 &&
+        data.planType is string && data.planType.size() >= 1 && data.planType.size() <= 80 &&
+        data.maxDevices is int && data.maxDevices >= 1 && data.maxDevices <= 1000 &&
+        data.startsAt is string && data.startsAt.size() >= 10 && data.startsAt.size() <= 64 &&
+        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 64 &&
+        data.status in ['active', 'expired', 'suspended'] &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDevice(data, deviceId) {
+      return data.keys().hasAll(['deviceId', 'deviceName', 'platform', 'model', 'subscriptionId', 'status', 'expiresAt', 'blockReason', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['deviceId', 'deviceName', 'platform', 'model', 'subscriptionId', 'status', 'expiresAt', 'blockReason', 'lastSeenAt', 'createdAt', 'updatedAt']) &&
+        data.deviceId is string && data.deviceId == deviceId &&
+        data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 160 &&
+        data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 64 &&
+        data.model is string && data.model.size() >= 1 && data.model.size() <= 120 &&
+        isOptionalString(data, 'subscriptionId', 128) &&
+        data.status in ['active', 'suspended', 'expired', 'pending'] &&
+        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 64 &&
+        data.blockReason is string && data.blockReason.size() <= 500 &&
+        isOptionalString(data, 'lastSeenAt', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // Startup connection test document (read-only ping)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // Admins collection (keyed by lowercase email)
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidEmailDocId(adminId) && (
+        adminId == currentEmail() || hasPerm('admins')
+      );
+      allow list: if isVerifiedUser() && hasPerm('admins');
+
+      allow create: if isVerifiedUser() &&
+        isValidEmailDocId(adminId) &&
+        isValidAdmin(incoming(), adminId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (isSuperAdmin() && adminId == 'mustafanaseer5@gmail.com' && incoming().role == 'super_admin' && incoming().isActive == true) ||
+          (hasPerm('admins') && adminId != 'mustafanaseer5@gmail.com' && incoming().role != 'super_admin')
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidEmailDocId(adminId) &&
+        isValidAdmin(incoming(), adminId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().email == existing().email &&
+        incoming().addedBy == existing().addedBy &&
+        incoming().updatedAt == request.time &&
+        (
+          (isSuperAdmin() && adminId == 'mustafanaseer5@gmail.com' && incoming().role == 'super_admin' && incoming().isActive == true) ||
+          (hasPerm('admins') && adminId != 'mustafanaseer5@gmail.com' && incoming().role != 'super_admin' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'isActive', 'updatedAt']))
+        );
+
+      // Super Admin can never be deleted
+      allow delete: if isVerifiedUser() &&
+        isValidEmailDocId(adminId) &&
+        adminId != 'mustafanaseer5@gmail.com' &&
+        hasPerm('admins');
+    }
+
+    // Servers collection (strictly Admin-only: contains upstream credentials)
+    match /servers/{serverId} {
+      allow get: if isVerifiedUser() && isValidId(serverId) && hasPerm('servers');
+      allow list: if isVerifiedUser() && hasPerm('servers');
+
+      allow create: if isVerifiedUser() &&
+        isValidId(serverId) &&
+        isValidServer(incoming(), serverId) &&
+        incoming().updatedAt == request.time &&
+        hasPerm('servers');
+
+      allow update: if isVerifiedUser() &&
+        isValidId(serverId) &&
+        isValidServer(incoming(), serverId) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        hasPerm('servers') &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'baseUrl', 'm3uUrl', 'username', 'password', 'type',
+          'priority', 'isActive', 'lastSyncAt', 'lastStatus', 'lastError',
+          'failCount', 'tempDisabledUntil', 'channelCount', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(serverId) && hasPerm('servers');
+    }
+
+    // Channels collection (player clients may read active channels; admins manage all)
+    match /channels/{channelId} {
+      allow get: if isVerifiedUser() && isValidId(channelId) && (
+        hasPerm('channels') || existing().isActive == true
+      );
+      allow list: if isVerifiedUser() && (
+        hasPerm('channels') || existing().isActive == true
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(channelId) &&
+        isValidChannel(incoming(), channelId) &&
+        incoming().updatedAt == request.time &&
+        hasPerm('channels');
+
+      allow update: if isVerifiedUser() &&
+        isValidId(channelId) &&
+        isValidChannel(incoming(), channelId) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        hasPerm('channels') &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'normalizedKey', 'category', 'logoUrl', 'preferredServerId', 'isActive', 'streamCount', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(channelId) && hasPerm('channels');
+    }
+
+    // Channel Streams collection (player clients may read healthy streams; admins manage all)
+    match /channel_streams/{streamId} {
+      allow get: if isVerifiedUser() && isValidId(streamId) && (
+        hasPerm('channels') || existing().isHealthy == true
+      );
+      allow list: if isVerifiedUser() && (
+        hasPerm('channels') || existing().isHealthy == true
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(streamId) &&
+        isValidChannelStream(incoming(), streamId) &&
+        incoming().updatedAt == request.time &&
+        hasPerm('channels') &&
+        exists(/databases/$(database)/documents/channels/$(incoming().channelId)) &&
+        exists(/databases/$(database)/documents/servers/$(incoming().serverId));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(streamId) &&
+        isValidChannelStream(incoming(), streamId) &&
+        incoming().id == existing().id &&
+        incoming().channelId == existing().channelId &&
+        incoming().serverId == existing().serverId &&
+        incoming().updatedAt == request.time &&
+        (hasPerm('channels') || hasPerm('logs')) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy',
+          'failCount', 'tempDisabledUntil', 'lastError', 'lastCheckedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(streamId) && hasPerm('channels');
+    }
+
+    // Failover Events collection
+    match /failover_events/{eventId} {
+      allow get: if isVerifiedUser() && isValidId(eventId) && hasPerm('logs');
+      allow list: if isVerifiedUser() && hasPerm('logs');
+
+      allow create: if isVerifiedUser() &&
+        isValidId(eventId) &&
+        isValidFailoverEvent(incoming(), eventId) &&
+        incoming().reportedAt == request.time &&
+        (hasPerm('logs') || hasPerm('channels')) &&
+        exists(/databases/$(database)/documents/channels/$(incoming().channelId)) &&
+        exists(/databases/$(database)/documents/channel_streams/$(incoming().streamId)) &&
+        exists(/databases/$(database)/documents/servers/$(incoming().serverId));
+
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(eventId) && hasPerm('logs');
+    }
+
+    // Subscriptions collection
+    match /subscriptions/{subscriptionId} {
+      allow get: if isVerifiedUser() && isValidId(subscriptionId) && (
+        hasPerm('subscriptions') || hasPerm('devices')
+      );
+      allow list: if isVerifiedUser() && (
+        hasPerm('subscriptions') || hasPerm('devices')
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(subscriptionId) &&
+        isValidSubscription(incoming(), subscriptionId) &&
+        incoming().updatedAt == request.time &&
+        hasPerm('subscriptions');
+
+      allow update: if isVerifiedUser() &&
+        isValidId(subscriptionId) &&
+        isValidSubscription(incoming(), subscriptionId) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        hasPerm('subscriptions') &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'label', 'planType', 'maxDevices', 'startsAt', 'expiresAt', 'status', 'notes', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(subscriptionId) && hasPerm('subscriptions');
+    }
+
+    // Devices collection
+    match /devices/{deviceId} {
+      allow get: if isVerifiedUser() && isValidId(deviceId) && hasPerm('devices');
+      allow list: if isVerifiedUser() && hasPerm('devices');
+
+      allow create: if isVerifiedUser() &&
+        isValidId(deviceId) &&
+        isValidDevice(incoming(), deviceId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        hasPerm('devices') &&
+        (
+          !('subscriptionId' in incoming()) ||
+          incoming().subscriptionId == null ||
+          exists(/databases/$(database)/documents/subscriptions/$(incoming().subscriptionId))
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidId(deviceId) &&
+        isValidDevice(incoming(), deviceId) &&
+        incoming().deviceId == existing().deviceId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        hasPerm('devices') &&
+        (
+          !('subscriptionId' in incoming()) ||
+          incoming().subscriptionId == null ||
+          exists(/databases/$(database)/documents/subscriptions/$(incoming().subscriptionId))
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'deviceName', 'platform', 'model', 'subscriptionId', 'status',
+          'expiresAt', 'blockReason', 'lastSeenAt', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(deviceId) && hasPerm('devices');
+    }
+  }
+}

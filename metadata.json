@@ -1,0 +1,6 @@
+{
+  "name": "StreamCore Admin — لوحة إدارة البث والأجهزة",
+  "description": "لوحة تحكم متقدمة لإدارة القنوات متعددة السيرفرات، توحيد البدائل التلقائي، ومراقبة الأجهزة والاشتراكات والفصل اللحظي عبر Firebase Firestore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
