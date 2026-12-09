@@ -88,21 +88,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     };
   }, []);
 
-  const handleSeedInitial = async () => {
-    setSeeding(true);
-    setError(null);
-    setFeedback(null);
-    try {
-      await seedInitialServers();
-      await loadServers();
-      onServersChanged?.();
-      setFeedback('تمت تهيئة المصادر الأولية الثلاثة بنجاح في Firestore.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تهيئة السيرفرات.');
-    } finally {
-      setSeeding(false);
-    }
-  };
+
 
   const handleSyncNow = async (srv: ServerRecord) => {
     abortRef.current?.abort();
@@ -355,20 +341,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
             استيراد قوائم M3U / JSON يدوياً.
           </p>
         </div>
-
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            disabled={seeding}
-            onClick={handleSeedInitial}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Database className="w-4 h-4 text-slate-600" />
-            <span>
-              {seeding ? 'جاري التهيئة...' : 'تهيئة المصادر الأولية (3 سيرفرات)'}
-            </span>
-          </button>
-
           <button
             type="button"
             onClick={() => setShowImportServersModal(true)}
