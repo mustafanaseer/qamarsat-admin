@@ -1,7 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
-  Database,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
@@ -14,10 +16,19 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
-import { parseChannelsAuto } from '../domain/playlistParser';
-import type { ParsedServerInput } from '../domain/serverImportParser';
+import {
+  inspectUpstreamResponseText,
+  parseChannelsAuto,
+  parseXtreamCategories,
+  parseXtreamVodJson,
+} from '../domain/playlistParser';
+import {
+  type ParsedServerInput,
+  parseServersFromText,
+} from '../domain/serverImportParser';
 import type { ParsedPlaylistItem, ServerRecord, ServerType } from '../domain/types';
 import {
+  buildServerApiEndpoints,
   deleteServer,
   fetchServerPlaylistFromBrowser,
   fetchServerPlaylistViaProxy,
@@ -26,8 +37,8 @@ import {
   resetServerHealth,
   saveManyServers,
   saveServer,
-  seedInitialServers,
   syncParsedItemsToFirestore,
+  syncVodItemsToFirestore,
 } from '../services/serverService';
 import { ServerImportModal } from './ServerImportModal';
 
@@ -41,10 +52,10 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
   const [servers, setServers] = useState<ServerRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [failedServer, setFailedServer] = useState<ServerRecord | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({});
   const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [seeding, setSeeding] = useState(false);
 
   // Add/Edit modal state
   const [editingServer, setEditingServer] = useState<Partial<ServerRecord> | null>(
@@ -53,13 +64,17 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
   const [isNewServer, setIsNewServer] = useState(true);
   const [savingForm, setSavingForm] = useState(false);
 
-  // Manual M3U/JSON fallback import modal
+  // Per-server Manual JSON / M3U / VOD fallback modal
   const [manualServer, setManualServer] = useState<ServerRecord | null>(null);
+  const [manualMode, setManualMode] = useState<'auto' | 'live' | 'vod'>('auto');
+  const [manualCatsText, setManualCatsText] = useState('');
   const [manualText, setManualText] = useState('');
   const [manualFileName, setManualFileName] = useState('');
+  const [manualError, setManualError] = useState<string | null>(null);
   const [importingManual, setImportingManual] = useState(false);
+  const [copiedApiKey, setCopiedApiKey] = useState<string | null>(null);
 
-  // Multi-mode server import modal
+  // Bulk IPTV accounts import modal
   const [showImportServersModal, setShowImportServersModal] = useState(false);
 
   const sessionRef = useRef(0);
@@ -88,7 +103,29 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     };
   }, []);
 
+  const manualEndpoints = useMemo(
+    () => (manualServer ? buildServerApiEndpoints(manualServer) : null),
+    [manualServer]
+  );
 
+  const openManualModal = (srv: ServerRecord) => {
+    setManualServer(srv);
+    setManualMode('auto');
+    setManualCatsText('');
+    setManualText('');
+    setManualFileName('');
+    setManualError(null);
+  };
+
+  const copyApiUrl = async (key: string, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedApiKey(key);
+      setTimeout(() => setCopiedApiKey(null), 1800);
+    } catch {
+      // Clipboard blocked
+    }
+  };
 
   const handleSyncNow = async (srv: ServerRecord) => {
     abortRef.current?.abort();
@@ -97,37 +134,46 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
 
     setSyncingId(srv.id);
     setError(null);
+    setFailedServer(null);
     setFeedback(null);
     try {
-      const { items, totalFound, truncated } = await fetchServerPlaylistViaProxy(
-        srv,
-        controller.signal
-      );
-      if (items.length === 0) {
+      const { items, vodItems, totalFound, vodFound, truncated } =
+        await fetchServerPlaylistViaProxy(srv, controller.signal);
+
+      if (items.length === 0 && vodItems.length === 0) {
         throw new Error(
-          'لم يتم العثور على قنوات صالحة في استجابة السيرفر. يمكنك تجربة الاستيراد اليدوي.'
+          'لم يتم العثور على قنوات أو مكتبة صالحة في استجابة السيرفر. استخدم نافذة API واللصق اليدوي.'
         );
       }
-      const res = await syncParsedItemsToFirestore({
-        server: srv,
-        items,
-        maxImport: 150,
-      });
+
+      const res =
+        items.length > 0
+          ? await syncParsedItemsToFirestore({ server: srv, items })
+          : { channelsCount: 0, streamsCount: 0 };
+
+      const savedVod =
+        vodItems.length > 0
+          ? await syncVodItemsToFirestore({ server: srv, items: vodItems })
+          : 0;
+
       await loadServers();
       onServersChanged?.();
       setFeedback(
-        `تمت مزامنة ${res.streamsCount} رابط وتوحيدها تحت ${res.channelsCount} قناة من ${srv.name}${
-          truncated ? ` (من أصل ${totalFound} قناة)` : ''
-        }.`
+        `تمت مزامنة ${res.streamsCount} قناة مباشرة (في ${res.channelsCount} قناة موحدة)` +
+          (savedVod > 0 ? ` و ${savedVod} مادة VOD` : '') +
+          ` من ${srv.name}` +
+          (truncated ? ` (إجمالي المصدر: ${totalFound} مباشر / ${vodFound} VOD)` : '') +
+          '.'
       );
     } catch (err) {
       if (controller.signal.aborted) return;
       const msg =
         err instanceof Error
           ? err.message
-          : 'فشلت المزامنة المباشرة. استخدم الاستيراد من ملف أو الجلب من المتصفح.';
+          : 'فشلت المزامنة المباشرة. افتح رابط API في نافذة جديدة ثم الصق الاستجابة.';
       await markServerSyncError(srv.id, msg).catch(() => undefined);
       await loadServers();
+      setFailedServer(srv);
       setError(`${srv.name}: ${msg}`);
     } finally {
       if (!controller.signal.aborted) {
@@ -143,28 +189,41 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
 
     setSyncingId(srv.id);
     setError(null);
+    setFailedServer(null);
     setFeedback(null);
     try {
-      const items = await fetchServerPlaylistFromBrowser(srv, controller.signal);
-      if (items.length === 0) {
+      const { items, vodItems } = await fetchServerPlaylistFromBrowser(
+        srv,
+        controller.signal
+      );
+      if (items.length === 0 && vodItems.length === 0) {
         throw new Error('لم ترجع أي قنوات صالحة من المتصفح.');
       }
-      const res = await syncParsedItemsToFirestore({
-        server: srv,
-        items,
-        maxImport: 150,
-      });
+
+      const res =
+        items.length > 0
+          ? await syncParsedItemsToFirestore({ server: srv, items })
+          : { channelsCount: 0, streamsCount: 0 };
+
+      const savedVod =
+        vodItems.length > 0
+          ? await syncVodItemsToFirestore({ server: srv, items: vodItems })
+          : 0;
+
       await loadServers();
       onServersChanged?.();
       setFeedback(
-        `تم جلب ${res.streamsCount} رابط مباشرة عبر المتصفح وتوحيدها تحت ${res.channelsCount} قناة.`
+        `تم جلب ${res.streamsCount} قناة مباشرة` +
+          (savedVod > 0 ? ` و ${savedVod} مادة VOD` : '') +
+          ` عبر المتصفح وتوحيدها في ${res.channelsCount} قناة.`
       );
     } catch (err) {
       if (controller.signal.aborted) return;
       const msg =
         err instanceof Error
           ? err.message
-          : 'تعذر الجلب من المتصفح (قد يمنع السيرفر CORS أو الحساب غير مفعل). استخدم رفع ملف M3U/TXT.';
+          : 'حجب المتصفح الاتصال المباشر (Mixed Content أو CORS). افتح رابط API في نافذة جديدة والصق الاستجابة.';
+      setFailedServer(srv);
       setError(`${srv.name}: ${msg}`);
     } finally {
       if (!controller.signal.aborted) {
@@ -176,12 +235,13 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
   const handleManualFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setManualError(null);
     setManualFileName(file.name);
     try {
       const content = await file.text();
       setManualText(content);
     } catch {
-      setError('تعذر قراءة الملف المختار.');
+      setManualError('تعذر قراءة الملف المختار.');
     }
   };
 
@@ -189,40 +249,103 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     e.preventDefault();
     if (!manualServer) return;
     setImportingManual(true);
+    setManualError(null);
     setError(null);
     setFeedback(null);
+
     try {
-      const trimmed = manualText.trim();
-      if (!trimmed) {
-        throw new Error('يرجى رفع ملف أو لصق محتوى M3U / JSON / سطور قنوات أولاً.');
+      const inspection = inspectUpstreamResponseText(manualText);
+      if (!inspection.ok) {
+        throw new Error(
+          inspection.message ||
+            'يرجى لصق استجابة JSON أو M3U صالحة أو رفع ملف من جهازك.'
+        );
+      }
+
+      const categoryMap = manualCatsText.trim()
+        ? parseXtreamCategories(manualCatsText)
+        : undefined;
+
+      const endpoints = buildServerApiEndpoints(manualServer);
+      const trimmed = manualText.replace(/^\uFEFF/, '').trim();
+
+      // Detect whether pasted payload is VOD or Live channels
+      let treatAsVod = manualMode === 'vod';
+      if (manualMode === 'auto' && inspection.kind === 'json') {
+        try {
+          const preview = JSON.parse(trimmed) as unknown;
+          const first = Array.isArray(preview) ? preview[0] : null;
+          if (
+            first &&
+            typeof first === 'object' &&
+            ((first as { stream_type?: string }).stream_type === 'movie' ||
+              'container_extension' in first)
+          ) {
+            treatAsVod = true;
+          }
+        } catch {
+          // Handled below
+        }
+      }
+
+      if (treatAsVod) {
+        if (inspection.kind !== 'json') {
+          throw new Error('استيراد مكتبة الأفلام (VOD) يتطلب لصق استجابة JSON من get_vod_streams.');
+        }
+        const parsedVod = JSON.parse(trimmed) as unknown;
+        const vodItems = parseXtreamVodJson(
+          parsedVod,
+          endpoints.cleanBase,
+          manualServer.username,
+          manualServer.password,
+          categoryMap
+        );
+        if (vodItems.length === 0) {
+          throw new Error('لم يتم العثور على عناصر VOD صالحة داخل ملف JSON.');
+        }
+        const savedCount = await syncVodItemsToFirestore({
+          server: manualServer,
+          items: vodItems,
+        });
+        setManualServer(null);
+        setManualText('');
+        setManualCatsText('');
+        setManualFileName('');
+        await loadServers();
+        onServersChanged?.();
+        setFeedback(`تم استيراد ${savedCount} مادة إلى مكتبة VOD الخاصة بـ ${manualServer.name}.`);
+        return;
       }
 
       const items = parseChannelsAuto(trimmed, {
-        baseUrl: manualServer.baseUrl,
+        baseUrl: endpoints.cleanBase,
         username: manualServer.username,
         password: manualServer.password,
+        categoryMap,
       });
 
       if (items.length === 0) {
-        throw new Error('لم يتم التعرف على روابط بث صالحة داخل الملف أو النص.');
+        throw new Error(
+          'لم يتم التعرف على قنوات صالحة داخل النص. تأكد من عدم لصق صفحة HTML أو رابط get.php منفرد.'
+        );
       }
 
       const res = await syncParsedItemsToFirestore({
         server: manualServer,
         items,
-        maxImport: 150,
       });
 
       setManualServer(null);
       setManualText('');
+      setManualCatsText('');
       setManualFileName('');
       await loadServers();
       onServersChanged?.();
       setFeedback(
-        `تم الاستيراد بنجاح: ${res.streamsCount} رابط في ${res.channelsCount} قناة.`
+        `تم الاستيراد بنجاح: ${res.streamsCount} رابط بث في ${res.channelsCount} قناة لسيرفر ${manualServer.name}.`
       );
     } catch (err) {
-      setError(
+      setManualError(
         err instanceof Error ? err.message : 'تعذر تحليل المحتوى المستورد.'
       );
     } finally {
@@ -248,13 +371,45 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
       const res = await syncParsedItemsToFirestore({
         server: created,
         items: params.items,
-        maxImport: 150,
       });
       await loadServers();
       onServersChanged?.();
       setFeedback(
         `تم إنشاء السيرفر "${created.name}" واستيراد ${res.streamsCount} رابط في ${res.channelsCount} قناة.`
       );
+    }
+  };
+
+  const handleFillSingleFromCredentialFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !editingServer) return;
+    try {
+      const text = await file.text();
+      const parsed = parseServersFromText(text, servers.length + 1);
+      if (parsed.length === 0) {
+        setError('لم يتم العثور على بيانات دخول IPTV صالحة داخل الملف.');
+        return;
+      }
+      if (parsed.length > 1) {
+        setEditingServer(null);
+        setShowImportServersModal(true);
+        setFeedback(`الملف يحتوي على ${parsed.length} حسابات — استخدم نافذة الاستيراد الجماعي.`);
+        return;
+      }
+      const first = parsed[0];
+      setEditingServer({
+        ...editingServer,
+        name: first.name,
+        baseUrl: first.baseUrl,
+        m3uUrl: first.m3uUrl || '',
+        username: first.username,
+        password: first.password,
+        type: first.type,
+      });
+    } catch {
+      setError('تعذر قراءة ملف تسجيل الدخول.');
     }
   };
 
@@ -266,7 +421,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     try {
       const rawId =
         editingServer.id ||
-        `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        `srv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       await saveServer({
         id: rawId,
         name: editingServer.name || '',
@@ -274,7 +429,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
         m3uUrl: editingServer.m3uUrl || '',
         username: editingServer.username || '',
         password: editingServer.password || '',
-        type: (editingServer.type as ServerType) || 'm3u',
+        type: (editingServer.type as ServerType) || 'xtream',
         priority: Number(editingServer.priority ?? 1),
         isActive: editingServer.isActive ?? true,
         isNew: isNewServer,
@@ -334,11 +489,11 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-bold text-slate-900">
-            مصادر السيرفرات والمزامنة
+            مصادر السيرفرات وحسابات IPTV
           </h2>
           <p className="text-sm text-slate-600 mt-0.5">
-            ضبط أولويات السيرفرات، مزامنة القنوات تلقائياً عبر الخادم، أو
-            استيراد قوائم M3U / JSON يدوياً.
+            إضافة السيرفرات عبر بيانات Xtream القياسية (Host + Username + Password)،
+            مزامنة القنوات والمكتبة، أو لصق استجابة API محلياً.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -348,7 +503,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <FileUp className="w-4 h-4 text-blue-700" />
-            <span>استيراد من ملف / نص (متعدد)</span>
+            <span>استيراد مجموعة سيرفرات / حسابات IPTV دفعة واحدة</span>
           </button>
 
           <button
@@ -356,13 +511,13 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
             onClick={() => {
               setIsNewServer(true);
               setEditingServer({
-                id: `srv_${Date.now()}`,
+                id: `srv_${Date.now().toString(36)}`,
                 name: '',
-                baseUrl: 'http://',
+                baseUrl: '',
                 m3uUrl: '',
                 username: '',
                 password: '',
-                type: 'm3u',
+                type: 'xtream',
                 priority: servers.length + 1,
                 isActive: true,
               });
@@ -376,15 +531,29 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
       </div>
 
       {error && (
-        <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 flex items-center justify-between gap-4">
+        <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800 flex flex-wrap items-center justify-between gap-3">
           <span>{error}</span>
-          <button
-            type="button"
-            onClick={() => setError(null)}
-            className="text-xs font-medium text-red-700 underline cursor-pointer shrink-0"
-          >
-            إخفاء
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {failedServer && (
+              <button
+                type="button"
+                onClick={() => openManualModal(failedServer)}
+                className="px-3 py-1.5 text-xs font-semibold bg-white border border-red-300 text-red-800 hover:bg-red-100 rounded-md cursor-pointer"
+              >
+                فتح رابط API ولصق الاستجابة
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setFailedServer(null);
+              }}
+              className="text-xs font-medium text-red-700 underline cursor-pointer"
+            >
+              إخفاء
+            </button>
+          </div>
         </div>
       )}
 
@@ -414,8 +583,8 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
               لا توجد سيرفرات مضافة في قاعدة البيانات حتى الآن.
             </p>
             <p className="text-xs text-slate-500">
-              اضغط على «تهيئة المصادر الأولية» لإضافة السيرفرات الثلاثة الجاهزة
-              أو أضف سيرفراً جديداً.
+              استخدم «إضافة سيرفر» لإدخال Host + Username + Password أو «استيراد
+              مجموعة سيرفرات / حسابات IPTV دفعة واحدة».
             </p>
           </div>
         ) : (
@@ -545,15 +714,11 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => {
-                              setManualServer(srv);
-                              setManualText('');
-                              setManualFileName('');
-                            }}
+                            onClick={() => openManualModal(srv)}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-md whitespace-nowrap cursor-pointer"
                           >
                             <FileText className="w-3.5 h-3.5" />
-                            <span>ملف / لصق</span>
+                            <span>API / لصق</span>
                           </button>
 
                           <button
@@ -605,21 +770,94 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
         )}
       </div>
 
-      {/* Add / Edit Server Modal */}
+      {/* Add / Edit Server Modal (IPTV Standard Credentials) */}
       {editingServer && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4">
-            <h3 className="text-base font-bold text-slate-900">
-              {isNewServer ? 'إضافة سيرفر جديد' : 'تعديل بيانات السيرفر'}
-            </h3>
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-base font-bold text-slate-900">
+                {isNewServer ? 'إضافة سيرفر IPTV جديد' : 'تعديل بيانات السيرفر'}
+              </h3>
+              {isNewServer && (
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-lg text-slate-700 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-blue-700" />
+                  <span>رفع ملف دخول</span>
+                  <input
+                    type="file"
+                    accept=".txt,.csv,.json,.m3u,.conf,.list,text/*"
+                    onChange={handleFillSingleFromCredentialFile}
+                    className="hidden"
+                  />
+                </label>
+              )}
+            </div>
+
             <form onSubmit={handleSaveForm} className="space-y-3.5">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  اسم السيرفر
+                  Host / Base URL
                 </label>
                 <input
                   type="text"
+                  dir="ltr"
                   required
+                  placeholder="http://vipxtv.net:80"
+                  value={editingServer.baseUrl || ''}
+                  onChange={(e) =>
+                    setEditingServer({ ...editingServer, baseUrl: e.target.value })
+                  }
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    required
+                    placeholder="sabry01006507630"
+                    value={editingServer.username || ''}
+                    onChange={(e) =>
+                      setEditingServer({
+                        ...editingServer,
+                        username: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Password
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    required
+                    placeholder="sabry010023143"
+                    value={editingServer.password || ''}
+                    onChange={(e) =>
+                      setEditingServer({
+                        ...editingServer,
+                        password: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  اسم السيرفر (اختياري)
+                </label>
+                <input
+                  type="text"
+                  placeholder="اتركه فارغاً للتسمية التلقائية (مثل: سيرفر 1)"
                   value={editingServer.name || ''}
                   onChange={(e) =>
                     setEditingServer({ ...editingServer, name: e.target.value })
@@ -631,10 +869,10 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    النوع
+                    نوع الاتصال
                   </label>
                   <select
-                    value={editingServer.type || 'm3u'}
+                    value={editingServer.type || 'xtream'}
                     onChange={(e) =>
                       setEditingServer({
                         ...editingServer,
@@ -643,8 +881,8 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                     }
                     className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                   >
+                    <option value="xtream">Xtream API (Host + User + Pass)</option>
                     <option value="m3u">M3U Plus</option>
-                    <option value="xtream">Xtream Codes</option>
                   </select>
                 </div>
 
@@ -671,72 +909,18 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  رابط السيرفر الأساسي (Base URL)
-                </label>
-                <input
-                  type="url"
-                  dir="ltr"
-                  required
-                  value={editingServer.baseUrl || ''}
-                  onChange={(e) =>
-                    setEditingServer({ ...editingServer, baseUrl: e.target.value })
-                  }
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
                   رابط M3U Plus المباشر (اختياري)
                 </label>
                 <input
                   type="url"
                   dir="ltr"
+                  placeholder="http://vipxtv.net:80/get.php?username=...&password=..."
                   value={editingServer.m3uUrl || ''}
                   onChange={(e) =>
                     setEditingServer({ ...editingServer, m3uUrl: e.target.value })
                   }
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    اسم المستخدم
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    required
-                    value={editingServer.username || ''}
-                    onChange={(e) =>
-                      setEditingServer({
-                        ...editingServer,
-                        username: e.target.value,
-                      })
-                    }
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    كلمة المرور
-                  </label>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    required
-                    value={editingServer.password || ''}
-                    onChange={(e) =>
-                      setEditingServer({
-                        ...editingServer,
-                        password: e.target.value,
-                      })
-                    }
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                  />
-                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
@@ -752,7 +936,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                   disabled={savingForm}
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
                 >
-                  {savingForm ? 'جاري الحفظ...' : 'حفظ البيانات'}
+                  {savingForm ? 'جاري الحفظ...' : 'حفظ السيرفر'}
                 </button>
               </div>
             </form>
@@ -760,45 +944,165 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
         </div>
       )}
 
-      {/* Manual M3U / JSON / File Import Modal */}
-      {manualServer && (
+      {/* Per-server API Links + Local JSON / M3U / VOD Paste Modal */}
+      {manualServer && manualEndpoints && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-xl p-6 space-y-4">
-            <div>
-              <h3 className="text-base font-bold text-slate-900">
-                استيراد قنوات من ملف أو نص — {manualServer.name}
-              </h3>
-              <p className="text-xs text-slate-500 mt-1">
-                اختر ملف M3U / M3U8 / TXT / JSON / CSV من جهازك أو الصق المحتوى
-                مباشرة ليتم تطبيع القنوات وربطها بهذا السيرفر.
-              </p>
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  استجابة API / محتوى M3U — {manualServer.name}
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  عند حظر المتصفح للاتصال المباشر (Mixed Content HTTPS إلى HTTP أو
+                  CORS أو صفحة HTML)، افتح رابط API في نافذة جديدة وانسخ النص ثم
+                  الصقه أدناه ليُحلل محلياً ويُحفظ بدفعات 400.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualServer(null)}
+                className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer shrink-0"
+              >
+                إغلاق
+              </button>
             </div>
-            <form onSubmit={handleManualImport} className="space-y-4">
-              <label className="flex items-center justify-center gap-2 p-4 border-2 border-dashed border-slate-300 hover:border-blue-600 rounded-xl bg-slate-50 cursor-pointer transition-colors text-xs font-medium text-slate-700">
-                <Upload className="w-4 h-4 text-blue-700" />
-                <span>
-                  {manualFileName
-                    ? `الملف المختار: ${manualFileName}`
-                    : 'رفع ملف من الجهاز (.m3u / .txt / .json / .csv)'}
-                </span>
-                <input
-                  type="file"
-                  accept=".m3u,.m3u8,.txt,.json,.csv,.list,text/*"
-                  onChange={handleManualFileSelect}
-                  className="hidden"
-                />
-              </label>
 
-              <textarea
-                rows={8}
-                dir="ltr"
-                required
-                placeholder={`#EXTM3U\n#EXTINF:-1 group-title="Sports",AR: beIN Sports 1 4K\nhttp://example.com:80/live/user/pass/101.ts\n\nأو سطور: اسم القناة | رابط البث | التصنيف | الجودة`}
-                value={manualText}
-                onChange={(e) => setManualText(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-              />
-              <div className="flex items-center justify-end gap-2.5">
+            {/* Generated Xtream API & M3U Endpoints */}
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+              <div className="text-xs font-semibold text-slate-800">
+                روابط API القياسية لهذا السيرفر (فتح في نافذة جديدة)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {[
+                  {
+                    key: 'live',
+                    label: 'القنوات المباشرة (get_live_streams)',
+                    url: manualEndpoints.liveStreamsUrl,
+                  },
+                  {
+                    key: 'cats',
+                    label: 'التصنيفات (get_live_categories)',
+                    url: manualEndpoints.liveCategoriesUrl,
+                  },
+                  {
+                    key: 'vod',
+                    label: 'مكتبة الأفلام (get_vod_streams)',
+                    url: manualEndpoints.vodStreamsUrl,
+                  },
+                  {
+                    key: 'm3u',
+                    label: 'ملف M3U Plus (get.php)',
+                    url: manualEndpoints.m3uUrl,
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 p-2 bg-white border border-slate-200 rounded-lg text-xs"
+                  >
+                    <a
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-medium text-blue-700 hover:underline truncate"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">فتح رابط API في نافذة جديدة · {item.label}</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => copyApiUrl(item.key, item.url)}
+                      aria-label={`نسخ ${item.label}`}
+                      className="p-1 text-slate-500 hover:text-slate-900 shrink-0 cursor-pointer"
+                    >
+                      {copiedApiKey === item.key ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {manualError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+                {manualError}
+              </div>
+            )}
+
+            <form onSubmit={handleManualImport} className="space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      { id: 'auto', label: 'اكتشاف تلقائي' },
+                      { id: 'live', label: 'قنوات مباشرة (Live / M3U)' },
+                      { id: 'vod', label: 'مكتبة الأفلام (VOD)' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setManualMode(opt.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                        manualMode === opt.id
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-lg text-slate-700 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-blue-700" />
+                  <span>
+                    {manualFileName
+                      ? manualFileName
+                      : 'رفع ملف (.json / .m3u / .txt)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".m3u,.m3u8,.txt,.json,.csv,.list,text/*"
+                    onChange={handleManualFileSelect}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  لصق استجابة JSON أو محتوى M3U لهذا السيرفر
+                </label>
+                <textarea
+                  rows={8}
+                  dir="ltr"
+                  required
+                  placeholder={`[{"stream_id":101,"name":"beIN Sports 1 4K","category_id":"1","stream_icon":"..."}]\n\nأو محتوى #EXTM3U الكامل`}
+                  value={manualText}
+                  onChange={(e) => setManualText(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  استجابة التصنيفات JSON (اختياري — لربط category_id باسم التصنيف)
+                </label>
+                <textarea
+                  rows={2}
+                  dir="ltr"
+                  placeholder='[{"category_id":"1","category_name":"Bein Sports"}]'
+                  value={manualCatsText}
+                  onChange={(e) => setManualCatsText(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setManualServer(null)}
@@ -809,9 +1113,11 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                 <button
                   type="submit"
                   disabled={importingManual}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer"
                 >
-                  {importingManual ? 'جاري التحليل والربط...' : 'تحليل واستيراد القنوات'}
+                  {importingManual
+                    ? 'جاري التحليل والحفظ في Firestore...'
+                    : 'تحليل وحفظ في قاعدة البيانات'}
                 </button>
               </div>
             </form>

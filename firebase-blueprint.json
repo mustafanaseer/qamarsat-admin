@@ -188,6 +188,10 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "serverName": {
+          "type": "string",
+          "maxLength": 160
+        },
         "streamUrl": {
           "type": "string",
           "minLength": 8,
@@ -229,6 +233,59 @@
         }
       },
       "required": ["id", "channelId", "serverId", "streamUrl", "rawTitle", "quality", "priorityScore", "isHealthy", "updatedAt"]
+    },
+    "VodItem": {
+      "title": "VodItem",
+      "description": "Video-on-Demand movie entry imported from an Xtream server and isolated by serverId.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serverName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "streamUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1024
+        },
+        "containerExtension": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "serverId", "serverName", "name", "category", "logoUrl", "streamUrl", "containerExtension", "updatedAt"]
     },
     "FailoverEvent": {
       "title": "FailoverEvent",
@@ -395,6 +452,10 @@
     "/channel_streams/{streamId}": {
       "schema": { "$ref": "#/entities/ChannelStream" },
       "description": "Multi-server stream links mapped to channels with quality and health scores."
+    },
+    "/vod_items/{vodId}": {
+      "schema": { "$ref": "#/entities/VodItem" },
+      "description": "Server-isolated VOD movie items imported from Xtream sources."
     },
     "/failover_events/{eventId}": {
       "schema": { "$ref": "#/entities/FailoverEvent" },

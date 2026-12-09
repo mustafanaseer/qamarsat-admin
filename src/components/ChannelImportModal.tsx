@@ -19,7 +19,12 @@ interface ChannelImportModalProps {
     name: string;
     category: string;
     logoUrl: string;
-    links: Array<{ serverId: string; streamUrl: string; quality: StreamQuality }>;
+    links: Array<{
+      serverId: string;
+      serverName?: string;
+      streamUrl: string;
+      quality: StreamQuality;
+    }>;
   }) => Promise<void>;
   onBulkImportToServer: (params: {
     server: ServerRecord;
@@ -95,7 +100,12 @@ export const ChannelImportModal: React.FC<ChannelImportModalProps> = ({
       if (!normalizeChannelName(name)) {
         throw new Error('اسم القناة غير صالح.');
       }
-      const validLinks = links.filter((l) => l.serverId && l.streamUrl.trim());
+      const validLinks = links
+        .filter((l) => l.serverId && l.streamUrl.trim())
+        .map((l) => ({
+          ...l,
+          serverName: servers.find((s) => s.id === l.serverId)?.name || l.serverId,
+        }));
       if (validLinks.length === 0) {
         throw new Error('أضف رابط بث واحد على الأقل مع اختيار السيرفر.');
       }

@@ -3,11 +3,18 @@ import {
   AlertOctagon,
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
+  Copy,
+  Film,
   Plus,
+  Power,
   RotateCcw,
   Search,
+  Server,
   SlidersHorizontal,
+  Trash2,
+  Tv,
   XCircle,
 } from 'lucide-react';
 import { resolvePlaybackCandidates } from '../domain/playbackResolver';
@@ -17,11 +24,14 @@ import type {
   ParsedPlaylistItem,
   ServerRecord,
   StreamQuality,
+  VodItemRecord,
 } from '../domain/types';
 import {
   createChannelWithMultipleStreams,
+  deleteServerChannelsAndVod,
   listAllStreams,
   listChannels,
+  listVodItems,
   recordFailoverReport,
   resetStreamHealth,
   seedQuickSampleChannels,
@@ -37,14 +47,27 @@ import { ChannelImportModal } from './ChannelImportModal';
 export const ChannelsSection: React.FC = () => {
   const [channels, setChannels] = useState<ChannelRecord[]>([]);
   const [streams, setStreams] = useState<ChannelStreamRecord[]>([]);
+  const [vodItems, setVodItems] = useState<VodItemRecord[]>([]);
   const [servers, setServers] = useState<ServerRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
+  // Per-server isolation filter + view tab (Live vs VOD)
+  const [selectedServerId, setSelectedServerId] = useState<string>('ALL');
+  const [viewKind, setViewKind] = useState<'live' | 'vod'>('live');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+
+  // Inline confirm for deleting all channels of a specific server
+  const [confirmDeleteServerId, setConfirmDeleteServerId] = useState<string | null>(
+    null
+  );
+  const [deletingServerChannels, setDeletingServerChannels] = useState(false);
+
+  // Clipboard copy feedback
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Channel Edit Form Modal
   const [editingChannel, setEditingChannel] = useState<ChannelRecord | null>(null);
@@ -60,14 +83,16 @@ export const ChannelsSection: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [chRows, stRows, srvRows] = await Promise.all([
-        listChannels(250),
-        listAllStreams(500),
+      const [chRows, stRows, vodRows, srvRows] = await Promise.all([
+        listChannels(2500),
+        listAllStreams(5000),
+        listVodItems(1500),
         listServers(),
       ]);
       if (reqId !== sessionRef.current) return;
       setChannels(chRows);
       setStreams(stRows);
+      setVodItems(vodRows);
       setServers(srvRows);
       if (!selectedChannelId && chRows[0]) setSelectedChannelId(chRows[0].id);
     } catch (err) {
@@ -82,33 +107,77 @@ export const ChannelsSection: React.FC = () => {
     void loadData();
   }, []);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    channels.forEach((c) => {
-      if (c.category) set.add(c.category);
-    });
-    return Array.from(set).sort();
-  }, [channels]);
-
-  const streamsByChannel = useMemo(() => {
-    const map = new Map<string, ChannelStreamRecord[]>();
-    for (const st of streams) {
-      const list = map.get(st.channelId) || [];
-      list.push(st);
-      map.set(st.channelId, list);
-    }
-    return map;
-  }, [streams]);
-
   const serverMap = useMemo(() => {
     const map = new Map<string, ServerRecord>();
     for (const s of servers) map.set(s.id, s);
     return map;
   }, [servers]);
 
+  // Streams scoped by selected server tab when isolated
+  const scopedStreams = useMemo(() => {
+    if (selectedServerId === 'ALL') return streams;
+    return streams.filter((st) => st.serverId === selectedServerId);
+  }, [streams, selectedServerId]);
+
+  const scopedStreamsByChannel = useMemo(() => {
+    const map = new Map<string, ChannelStreamRecord[]>();
+    for (const st of scopedStreams) {
+      const list = map.get(st.channelId) || [];
+      list.push(st);
+      map.set(st.channelId, list);
+    }
+    return map;
+  }, [scopedStreams]);
+
+  // Channels isolated by selected server tab
+  const serverIsolatedChannels = useMemo(() => {
+    if (selectedServerId === 'ALL') return channels;
+    return channels.filter((ch) => scopedStreamsByChannel.has(ch.id));
+  }, [channels, selectedServerId, scopedStreamsByChannel]);
+
+  // Server-specific channel counts for tabs
+  const serverChannelCounts = useMemo(() => {
+    const counts = new Map<string, Set<string>>();
+    for (const st of streams) {
+      let set = counts.get(st.serverId);
+      if (!set) {
+        set = new Set<string>();
+        counts.set(st.serverId, set);
+      }
+      set.add(st.channelId);
+    }
+    return counts;
+  }, [streams]);
+
+  const scopedVodItems = useMemo(() => {
+    if (selectedServerId === 'ALL') return vodItems;
+    return vodItems.filter((v) => v.serverId === selectedServerId);
+  }, [vodItems, selectedServerId]);
+
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    if (viewKind === 'vod') {
+      scopedVodItems.forEach((v) => {
+        if (v.category) set.add(v.category);
+      });
+    } else {
+      serverIsolatedChannels.forEach((c) => {
+        if (c.category) set.add(c.category);
+      });
+    }
+    return Array.from(set).sort();
+  }, [viewKind, serverIsolatedChannels, scopedVodItems]);
+
+  // Keep category selection valid when switching servers
+  useEffect(() => {
+    if (selectedCategory !== 'ALL' && !categories.includes(selectedCategory)) {
+      setSelectedCategory('ALL');
+    }
+  }, [categories, selectedCategory]);
+
   const filteredChannels = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return channels.filter((ch) => {
+    return serverIsolatedChannels.filter((ch) => {
       if (selectedCategory !== 'ALL' && ch.category !== selectedCategory) {
         return false;
       }
@@ -119,17 +188,43 @@ export const ChannelsSection: React.FC = () => {
         ch.category.toLowerCase().includes(q)
       );
     });
-  }, [channels, searchTerm, selectedCategory]);
+  }, [serverIsolatedChannels, searchTerm, selectedCategory]);
+
+  const filteredVodItems = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return scopedVodItems.filter((v) => {
+      if (selectedCategory !== 'ALL' && v.category !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        v.name.toLowerCase().includes(q) ||
+        v.category.toLowerCase().includes(q)
+      );
+    });
+  }, [scopedVodItems, searchTerm, selectedCategory]);
+
+  // Automatically keep selected channel within filtered list when switching servers
+  useEffect(() => {
+    if (viewKind !== 'live') return;
+    if (filteredChannels.length === 0) {
+      setSelectedChannelId(null);
+      return;
+    }
+    if (!selectedChannelId || !filteredChannels.some((c) => c.id === selectedChannelId)) {
+      setSelectedChannelId(filteredChannels[0].id);
+    }
+  }, [filteredChannels, selectedChannelId, viewKind]);
 
   const selectedChannel = useMemo(
-    () => channels.find((c) => c.id === selectedChannelId) || null,
-    [channels, selectedChannelId]
+    () => serverIsolatedChannels.find((c) => c.id === selectedChannelId) || null,
+    [serverIsolatedChannels, selectedChannelId]
   );
 
   const selectedChannelStreams = useMemo(() => {
     if (!selectedChannel) return [];
-    return streamsByChannel.get(selectedChannel.id) || [];
-  }, [selectedChannel, streamsByChannel]);
+    return scopedStreamsByChannel.get(selectedChannel.id) || [];
+  }, [selectedChannel, scopedStreamsByChannel]);
 
   const selectedManifest = useMemo(() => {
     if (!selectedChannel) return null;
@@ -139,6 +234,36 @@ export const ChannelsSection: React.FC = () => {
       servers,
     });
   }, [selectedChannel, selectedChannelStreams, servers]);
+
+  const handleCopyStreamUrl = async (id: string, url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleToggleChannelActive = async (ch: ChannelRecord) => {
+    setError(null);
+    try {
+      await updateChannelDetails({
+        channelId: ch.id,
+        name: ch.name,
+        category: ch.category,
+        logoUrl: ch.logoUrl,
+        preferredServerId: ch.preferredServerId,
+        isActive: !ch.isActive,
+      });
+      await loadData();
+      setFeedback(
+        ch.isActive ? `تم إيقاف القناة "${ch.name}".` : `تم تفعيل القناة "${ch.name}".`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تغيير حالة القناة.');
+    }
+  };
 
   const handleSaveChannelEdit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,7 +293,12 @@ export const ChannelsSection: React.FC = () => {
     name: string;
     category: string;
     logoUrl: string;
-    links: Array<{ serverId: string; streamUrl: string; quality: StreamQuality }>;
+    links: Array<{
+      serverId: string;
+      serverName?: string;
+      streamUrl: string;
+      quality: StreamQuality;
+    }>;
   }) => {
     const channelId = await createChannelWithMultipleStreams(params);
     await loadData();
@@ -185,9 +315,9 @@ export const ChannelsSection: React.FC = () => {
     const res = await syncParsedItemsToFirestore({
       server: params.server,
       items: params.items,
-      maxImport: 150,
     });
     await loadData();
+    setSelectedServerId(params.server.id);
     setFeedback(
       `تم استيراد ${res.streamsCount} رابط وتوحيدها تحت ${res.channelsCount} قناة في ${params.server.name}.`
     );
@@ -244,16 +374,39 @@ export const ChannelsSection: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteServerChannels = async (serverId: string) => {
+    setDeletingServerChannels(true);
+    setError(null);
+    try {
+      const res = await deleteServerChannelsAndVod(serverId);
+      setConfirmDeleteServerId(null);
+      await loadData();
+      const srvName = serverMap.get(serverId)?.name || serverId;
+      setFeedback(
+        `تم حذف ${res.deletedStreams} رابط بث و ${res.deletedVod} مادة VOD (${res.deletedChannels} قناة يتيمة) من ${srvName}.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'تعذر حذف قنوات السيرفر المحدد.'
+      );
+    } finally {
+      setDeletingServerChannels(false);
+    }
+  };
+
+  const activeServerRecord =
+    selectedServerId !== 'ALL' ? serverMap.get(selectedServerId) || null : null;
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-bold text-slate-900">
-            القنوات الموحدة وترتيب البدائل
+            القنوات والبدائل (معزولة حسب السيرفر)
           </h2>
           <p className="text-sm text-slate-600 mt-0.5">
-            ربط القنوات المتطابقة عبر السيرفرات، تحديد السيرفر المفضل لكل قناة،
-            ومعاينة ترتيب المرشحين عند التشغيل.
+            عزل قنوات وتصنيفات كل سيرفر على حدة أو عرض الكل الموحد، مع إدارة
+            البدائل ونسخ روابط البث كنص.
           </p>
         </div>
 
@@ -267,61 +420,193 @@ export const ChannelsSection: React.FC = () => {
         </button>
       </div>
 
+      {/* Per-Server Isolation Filter Tabs */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedServerId('ALL');
+                setConfirmDeleteServerId(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                selectedServerId === 'ALL'
+                  ? 'bg-blue-700 border-blue-700 text-white'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Server className="w-3.5 h-3.5" />
+              <span>الكل ({channels.length})</span>
+            </button>
+
+            {servers.map((srv) => {
+              const count = serverChannelCounts.get(srv.id)?.size ?? 0;
+              const isActiveTab = selectedServerId === srv.id;
+              return (
+                <button
+                  key={srv.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedServerId(srv.id);
+                    setConfirmDeleteServerId(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    isActiveTab
+                      ? 'bg-blue-700 border-blue-700 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <span>{srv.name}</span>
+                  <span
+                    className={`font-mono tabular-nums text-[11px] ${
+                      isActiveTab ? 'text-blue-100' : 'text-slate-500'
+                    }`}
+                  >
+                    ({count})
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Live vs VOD switcher */}
+            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setViewKind('live')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                  viewKind === 'live'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Tv className="w-3.5 h-3.5" />
+                <span className="tabular-nums">
+                  مباشر ({serverIsolatedChannels.length})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewKind('vod')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                  viewKind === 'vod'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Film className="w-3.5 h-3.5" />
+                <span className="tabular-nums">
+                  VOD ({scopedVodItems.length})
+                </span>
+              </button>
+            </div>
+
+            {activeServerRecord && (
+              confirmDeleteServerId === activeServerRecord.id ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={deletingServerChannels}
+                    onClick={() =>
+                      handleConfirmDeleteServerChannels(activeServerRecord.id)
+                    }
+                    className="px-3 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white rounded-lg whitespace-nowrap cursor-pointer"
+                  >
+                    {deletingServerChannels
+                      ? 'جاري الحذف...'
+                      : `تأكيد حذف قنوات ${activeServerRecord.name}`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteServerId(null)}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-lg cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteServerId(activeServerRecord.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>حذف قنوات هذا السيرفر</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
+        {/* Search & Category Filter */}
+        <div className="flex flex-col sm:flex-row gap-3 pt-2 border-t border-slate-100">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              aria-label="بحث عن قناة أو فيلم"
+              placeholder={
+                viewKind === 'vod'
+                  ? 'ابحث في مكتبة VOD...'
+                  : 'ابحث باسم القناة أو المفتاح الموحد...'
+              }
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className="w-full pr-9 pl-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+            />
+          </div>
+          <select
+            aria-label="تصفية حسب التصنيف"
+            value={selectedCategory}
+            onChange={(e) => setSelectedCategory(e.target.value)}
+            className="px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white min-w-48"
+          >
+            <option value="ALL">
+              جميع التصنيفات (
+              {viewKind === 'vod'
+                ? scopedVodItems.length
+                : serverIsolatedChannels.length}
+              )
+            </option>
+            {categories.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
       {error && (
         <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
           {error}
         </div>
       )}
       {feedback && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-sm text-emerald-800">
-          {feedback}
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-sm text-emerald-800 flex items-center justify-between gap-4">
+          <span>{feedback}</span>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-xs font-medium text-emerald-700 underline cursor-pointer shrink-0"
+          >
+            إغلاق
+          </button>
         </div>
       )}
 
-      {/* Search & Category Filter */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row gap-3">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            aria-label="بحث عن قناة"
-            placeholder="ابحث باسم القناة أو المفتاح الموحد..."
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pr-9 pl-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-          />
-        </div>
-        <select
-          aria-label="تصفية حسب التصنيف"
-          value={selectedCategory}
-          onChange={(e) => setSelectedCategory(e.target.value)}
-          className="px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white min-w-44"
-        >
-          <option value="ALL">جميع التصنيفات ({channels.length})</option>
-          {categories.map((cat) => (
-            <option key={cat} value={cat}>
-              {cat}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {/* Main Split: Channels List + Candidate Order Inspector */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {loading ? (
-            <div className="p-6 space-y-3">
-              {[1, 2, 3, 4].map((i) => (
-                <div key={i} className="h-11 bg-slate-100 rounded-lg animate-pulse" />
-              ))}
-            </div>
-          ) : filteredChannels.length === 0 ? (
+      {viewKind === 'vod' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          {filteredVodItems.length === 0 ? (
             <div className="p-10 text-center space-y-2">
               <p className="text-sm font-medium text-slate-700">
-                لا توجد قنوات مطابقة للبحث.
+                لا توجد مواد VOD محفوظة لهذا السيرفر حتى الآن.
               </p>
               <p className="text-xs text-slate-500">
-                قم بمزامنة أحد السيرفرات أو إضافة قناة يدوياً لتظهر هنا.
+                تتم مزامنة مكتبة الأفلام تلقائياً من حسابات Xtream أو عبر لصق
+                استجابة get_vod_streams في نافذة السيرفر.
               </p>
             </div>
           ) : (
@@ -329,224 +614,393 @@ export const ChannelsSection: React.FC = () => {
               <table className="w-full text-right border-collapse">
                 <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                   <tr>
-                    <th className="py-3 px-4">القناة</th>
+                    <th className="py-3 px-4">العنوان</th>
                     <th className="py-3 px-4">التصنيف</th>
-                    <th className="py-3 px-4">السيرفر المفضل</th>
-                    <th className="py-3 px-4">الروابط</th>
-                    <th className="py-3 px-4">تحرير</th>
+                    <th className="py-3 px-4">السيرفر</th>
+                    <th className="py-3 px-4">الصيغة</th>
+                    <th className="py-3 px-4">رابط البث (نص)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {filteredChannels.map((ch) => {
-                    const chStreams = streamsByChannel.get(ch.id) || [];
-                    const isSelected = ch.id === selectedChannelId;
-                    const prefName = ch.preferredServerId
-                      ? serverMap.get(ch.preferredServerId)?.name || ch.preferredServerId
-                      : 'تلقائي حسب الأولوية';
-                    return (
-                      <tr
-                        key={ch.id}
-                        className={`transition-colors ${
-                          isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
-                        }`}
-                      >
-                        <td className="py-3 px-4">
+                  {filteredVodItems.map((vod) => (
+                    <tr key={vod.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-semibold text-slate-900">
+                        {vod.name}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        {vod.category}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-700">
+                        {serverMap.get(vod.serverId)?.name || vod.serverName}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-xs uppercase text-slate-700">
+                        {vod.containerExtension}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <span
+                            dir="ltr"
+                            className="font-mono text-xs text-slate-500 truncate max-w-xs"
+                          >
+                            {vod.streamUrl}
+                          </span>
                           <button
                             type="button"
-                            onClick={() => setSelectedChannelId(ch.id)}
-                            className="text-right w-full cursor-pointer"
+                            onClick={() => handleCopyStreamUrl(vod.id, vod.streamUrl)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-800 rounded whitespace-nowrap cursor-pointer shrink-0"
                           >
-                            <div className="font-semibold text-slate-900 flex items-center gap-2">
-                              <span>{ch.name}</span>
-                              {!ch.isActive && (
-                                <span className="text-xs text-red-600 font-normal">
-                                  (موقوفة)
-                                </span>
-                              )}
-                            </div>
-                            <div
-                              dir="ltr"
-                              className="text-xs font-mono text-slate-400 truncate max-w-52"
-                            >
-                              {ch.normalizedKey}
-                            </div>
+                            {copiedId === vod.id ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" />
+                                <span>تم النسخ</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>نسخ الرابط</span>
+                              </>
+                            )}
                           </button>
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-600">
-                          {ch.category}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-700">
-                          {prefName}
-                        </td>
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs font-semibold text-slate-900">
-                          {chStreams.length}
-                        </td>
-                        <td className="py-3 px-4">
-                          <button
-                            type="button"
-                            onClick={() => setEditingChannel(ch)}
-                            aria-label={`تعديل ${ch.name}`}
-                            className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-md cursor-pointer"
-                          >
-                            <SlidersHorizontal className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
           )}
         </div>
-
-        {/* Selected Channel Candidates & Failover Order */}
-        <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          {!selectedChannel ? (
-            <div className="py-12 text-center text-sm text-slate-500">
-              اختر قناة من الجدول لعرض بدائلها وترتيب التشغيل التلقائي.
-            </div>
-          ) : (
-            <>
-              <div className="pb-4 border-b border-slate-100 flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">
-                    {selectedChannel.name}
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    {selectedChannel.category} · {selectedChannelStreams.length}{' '}
-                    روابط مرتبطة
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setEditingChannel(selectedChannel)}
-                  className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-                >
-                  تعديل القناة
-                </button>
+      ) : (
+        /* Main Split: Channels List + Candidate Order Inspector (NO video players) */
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {loading ? (
+              <div className="p-6 space-y-3">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="h-11 bg-slate-100 rounded-lg animate-pulse" />
+                ))}
               </div>
-
-              <div>
-                <h4 className="text-xs font-semibold text-slate-700 mb-2">
-                  ترتيب المرشحين الفعلي للمشغّل (Playback Resolver)
-                </h4>
-                {selectedManifest && selectedManifest.candidates.length > 0 ? (
-                  <div className="space-y-2">
-                    {selectedManifest.candidates.map((cand, idx) => (
-                      <div
-                        key={cand.streamId}
-                        className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-1"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="font-semibold text-slate-900">
-                            <span className="font-mono tabular-nums text-blue-700 ml-1.5">
-                              #{idx + 1}
-                            </span>
-                            {cand.serverName}
-                          </div>
-                          <div className="font-mono text-slate-700 tabular-nums">
-                            {cand.quality} · نقاط {cand.priorityScore}
-                          </div>
-                        </div>
-                        <div className="text-slate-500 flex items-center justify-between gap-2">
-                          <span>{cand.tierLabel}</span>
-                          <span dir="ltr" className="font-mono truncate max-w-44">
-                            {cand.streamUrl}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
-                    لا توجد روابط نشطة متاحة حالياً لهذه القناة.
-                  </p>
-                )}
+            ) : filteredChannels.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-slate-700">
+                  لا توجد قنوات مطابقة للفلترة الحالية.
+                </p>
+                <p className="text-xs text-slate-500">
+                  قم بمزامنة السيرفر أو لصق استجابة JSON/M3U لتظهر قنواته هنا.
+                </p>
               </div>
-
-              <div className="pt-3 border-t border-slate-100 space-y-2.5">
-                <h4 className="text-xs font-semibold text-slate-700">
-                  التحكم اليدوي في روابط البث (إعادة الترتيب ومحاكاة الأعطال)
-                </h4>
-                {selectedChannelStreams.map((st) => {
-                  const srvName =
-                    serverMap.get(st.serverId)?.name || st.serverId;
-                  const tempBlocked =
-                    st.tempDisabledUntil &&
-                    Date.parse(st.tempDisabledUntil) > Date.now();
-                  return (
-                    <div
-                      key={st.id}
-                      className="p-3 border border-slate-200 rounded-lg text-xs space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          {srvName} · {st.quality}
-                        </span>
-                        <span className="flex items-center gap-1 font-medium">
-                          {st.isHealthy && !tempBlocked ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span className="text-emerald-700">سليم</span>
-                            </>
-                          ) : (
-                            <>
-                              <XCircle className="w-3.5 h-3.5 text-red-600" />
-                              <span className="text-red-700">معطّل مؤقتاً</span>
-                            </>
-                          )}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono tabular-nums text-slate-600">
-                          النقاط: {st.priorityScore} · الأعطال: {st.failCount ?? 0}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleAdjustStreamScore(st, 10)}
-                            aria-label="رفع أولوية الرابط"
-                            className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5 text-slate-700" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleAdjustStreamScore(st, -10)}
-                            aria-label="خفض أولوية الرابط"
-                            className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5 text-slate-700" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSimulateFailover(st)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-xs text-amber-800 bg-amber-50 hover:bg-amber-100 rounded cursor-pointer"
-                          >
-                            <AlertOctagon className="w-3 h-3" />
-                            <span>تبليغ عطل</span>
-                          </button>
-                          {(!st.isHealthy || tempBlocked) && (
+            ) : (
+              <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+                <table className="w-full text-right border-collapse">
+                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <tr>
+                      <th className="py-3 px-4">القناة</th>
+                      <th className="py-3 px-4">التصنيف</th>
+                      <th className="py-3 px-4">السيرفر المفضل</th>
+                      <th className="py-3 px-4">الروابط</th>
+                      <th className="py-3 px-4">الإجراء</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {filteredChannels.map((ch) => {
+                      const chStreams = scopedStreamsByChannel.get(ch.id) || [];
+                      const isSelected = ch.id === selectedChannelId;
+                      const prefName = ch.preferredServerId
+                        ? serverMap.get(ch.preferredServerId)?.name ||
+                          ch.preferredServerId
+                        : 'تلقائي حسب الأولوية';
+                      return (
+                        <tr
+                          key={ch.id}
+                          className={`transition-colors ${
+                            isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/80'
+                          }`}
+                        >
+                          <td className="py-3 px-4">
                             <button
                               type="button"
-                              onClick={() => handleResetStream(st)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-xs text-blue-700 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
+                              onClick={() => setSelectedChannelId(ch.id)}
+                              className="text-right w-full cursor-pointer"
                             >
-                              <RotateCcw className="w-3 h-3" />
-                              <span>فك الحظر</span>
+                              <div className="font-semibold text-slate-900 flex items-center gap-2">
+                                <span>{ch.name}</span>
+                                {!ch.isActive && (
+                                  <span className="text-xs text-red-600 font-normal">
+                                    (موقوفة)
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                dir="ltr"
+                                className="text-xs font-mono text-slate-400 truncate max-w-52"
+                              >
+                                {ch.normalizedKey}
+                              </div>
                             </button>
-                          )}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-600">
+                            {ch.category}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-700">
+                            {prefName}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-xs font-semibold text-slate-900">
+                            {chStreams.length}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleChannelActive(ch)}
+                                aria-label={
+                                  ch.isActive
+                                    ? `إيقاف ${ch.name}`
+                                    : `تفعيل ${ch.name}`
+                                }
+                                className={`p-1.5 rounded-md cursor-pointer ${
+                                  ch.isActive
+                                    ? 'text-emerald-700 hover:bg-emerald-50'
+                                    : 'text-slate-400 hover:bg-slate-100'
+                                }`}
+                              >
+                                <Power className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingChannel(ch)}
+                                aria-label={`تعديل ${ch.name}`}
+                                className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded-md cursor-pointer"
+                              >
+                                <SlidersHorizontal className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Selected Channel Candidates & Failover Order */}
+          <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            {!selectedChannel ? (
+              <div className="py-12 text-center text-sm text-slate-500">
+                اختر قناة من الجدول لعرض بدائلها وترتيب التشغيل التلقائي ونسخ روابطها.
+              </div>
+            ) : (
+              <>
+                <div className="pb-4 border-b border-slate-100 flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      {selectedChannel.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {selectedChannel.category} ·{' '}
+                      <span className="tabular-nums">
+                        {selectedChannelStreams.length}
+                      </span>{' '}
+                      روابط مرتبطة
+                      {activeServerRecord ? ` في ${activeServerRecord.name}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleChannelActive(selectedChannel)}
+                      className={`px-3 py-1.5 text-xs font-medium border rounded-lg cursor-pointer ${
+                        selectedChannel.isActive
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                          : 'bg-red-50 border-red-200 text-red-800 hover:bg-red-100'
+                      }`}
+                    >
+                      {selectedChannel.isActive ? 'مفعّلة (إيقاف)' : 'معطّلة (تفعيل)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingChannel(selectedChannel)}
+                      className="px-3 py-1.5 text-xs font-medium bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
+                    >
+                      تعديل
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 className="text-xs font-semibold text-slate-700 mb-2">
+                    ترتيب المرشحين للتشغيل (Playback Resolver)
+                  </h4>
+                  {selectedManifest && selectedManifest.candidates.length > 0 ? (
+                    <div className="space-y-2">
+                      {selectedManifest.candidates.map((cand, idx) => (
+                        <div
+                          key={cand.streamId}
+                          className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-semibold text-slate-900">
+                              <span className="font-mono tabular-nums text-blue-700 ml-1.5">
+                                #{idx + 1}
+                              </span>
+                              {cand.serverName}
+                            </div>
+                            <div className="font-mono text-slate-700 tabular-nums">
+                              {cand.quality} · نقاط {cand.priorityScore}
+                            </div>
+                          </div>
+                          <div className="text-slate-500 flex items-center justify-between gap-2">
+                            <span>{cand.tierLabel}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyStreamUrl(
+                                  `cand_${cand.streamId}`,
+                                  cand.streamUrl
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded cursor-pointer shrink-0"
+                            >
+                              {copiedId === `cand_${cand.streamId}` ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                  <span>تم النسخ</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>نسخ رابط البث</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <div
+                            dir="ltr"
+                            className="font-mono text-[11px] text-slate-500 truncate"
+                          >
+                            {cand.streamUrl}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
+                      لا توجد روابط نشطة متاحة حالياً لهذه القناة.
+                    </p>
+                  )}
+                </div>
+
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <h4 className="text-xs font-semibold text-slate-700">
+                    التحكم اليدوي في روابط البث وترتيب البدائل
+                  </h4>
+                  {selectedChannelStreams.map((st) => {
+                    const srvName =
+                      serverMap.get(st.serverId)?.name ||
+                      st.serverName ||
+                      st.serverId;
+                    const tempBlocked =
+                      st.tempDisabledUntil &&
+                      Date.parse(st.tempDisabledUntil) > Date.now();
+                    return (
+                      <div
+                        key={st.id}
+                        className="p-3 border border-slate-200 rounded-lg text-xs space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {srvName} · {st.quality}
+                          </span>
+                          <span className="flex items-center gap-1 font-medium">
+                            {st.isHealthy && !tempBlocked ? (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span className="text-emerald-700">سليم</span>
+                              </>
+                            ) : (
+                              <>
+                                <XCircle className="w-3.5 h-3.5 text-red-600" />
+                                <span className="text-red-700">معطّل مؤقتاً</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+
+                        <div
+                          dir="ltr"
+                          className="font-mono text-[11px] text-slate-500 bg-slate-50 px-2 py-1 rounded truncate"
+                        >
+                          {st.streamUrl}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono tabular-nums text-slate-600">
+                            النقاط: {st.priorityScore} · الأعطال: {st.failCount ?? 0}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyStreamUrl(st.id, st.streamUrl)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-800 rounded cursor-pointer"
+                            >
+                              {copiedId === st.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                  <span>تم النسخ</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>نسخ رابط البث</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustStreamScore(st, 10)}
+                              aria-label="رفع أولوية الرابط"
+                              className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5 text-slate-700" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustStreamScore(st, -10)}
+                              aria-label="خفض أولوية الرابط"
+                              className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5 text-slate-700" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSimulateFailover(st)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs text-amber-800 bg-amber-50 hover:bg-amber-100 rounded cursor-pointer"
+                            >
+                              <AlertOctagon className="w-3 h-3" />
+                              <span>تبليغ عطل</span>
+                            </button>
+                            {(!st.isHealthy || tempBlocked) && (
+                              <button
+                                type="button"
+                                onClick={() => handleResetStream(st)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs text-blue-700 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>فك الحظر</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Edit Channel Modal */}
       {editingChannel && (

@@ -60,6 +60,7 @@ export interface ChannelStreamRecord {
   id: string;
   channelId: string;
   serverId: string;
+  serverName?: string;
   streamUrl: string;
   rawTitle: string;
   quality: StreamQuality;
@@ -70,6 +71,32 @@ export interface ChannelStreamRecord {
   lastError: string | null;
   lastCheckedAt: string | null;
   updatedAt: string;
+}
+
+export interface VodItemRecord {
+  id: string;
+  serverId: string;
+  serverName: string;
+  name: string;
+  category: string;
+  logoUrl: string;
+  streamUrl: string;
+  containerExtension: string;
+  updatedAt: string;
+}
+
+export interface ParsedVodItem {
+  name: string;
+  category: string;
+  logoUrl: string;
+  streamUrl: string;
+  containerExtension: string;
+}
+
+export interface UpstreamInspectionResult {
+  ok: boolean;
+  kind: 'json' | 'm3u' | 'html' | 'empty' | 'text';
+  message?: string;
 }
 
 export interface FailoverEventRecord {

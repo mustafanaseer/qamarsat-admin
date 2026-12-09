@@ -24,7 +24,7 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
   onImportServers,
   onImportPlaylistFileAsServer,
 }) => {
-  const [mode, setMode] = useState<'file' | 'text' | 'url'>('file');
+  const [mode, setMode] = useState<'text' | 'file' | 'url'>('text');
   const [rawText, setRawText] = useState('');
   const [fileName, setFileName] = useState('');
   const [singleUrl, setSingleUrl] = useState('');
@@ -52,7 +52,14 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
     }
     if (detectedPlaylistItems.length > 0) return [];
     return parseServersFromText(rawText, existingServerCount + 1);
-  }, [mode, rawText, singleUrl, singleName, existingServerCount, detectedPlaylistItems.length]);
+  }, [
+    mode,
+    rawText,
+    singleUrl,
+    singleName,
+    existingServerCount,
+    detectedPlaylistItems.length,
+  ]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -95,7 +102,7 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
 
       if (detectedServers.length === 0) {
         throw new Error(
-          'لم يتم التعرف على أي سيرفر في النص أو الملف. تأكد من وجود رابط http:// أو صيغة CSV/JSON.'
+          'لم يتم التعرف على أي حساب IPTV في النص أو الملف. تأكد من كتابة Host و Username و Password أو لصق رابط كامل.'
         );
       }
 
@@ -114,58 +121,59 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-slate-900">
-              إضافة واستيراد سيرفرات بأكثر من طريقة
+              استيراد مجموعة سيرفرات / حسابات IPTV دفعة واحدة
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              يدعم ملفات النص (TXT / CSV / JSON)، ملفات القوائم (M3U / M3U8)،
-              اللصق الجماعي، أو استخراج البيانات من رابط واحد.
+              يمثل كل حساب مستنداً مستقلاً في قاعدة البيانات مع تفعيل تلقائي
+              وأولوية متسلسلة. يدعم الصيغة المفصولة، الروابط الكاملة، صيغة
+              الأسطر المتتالية، ورفع ملفات الدخول.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer"
+            className="text-xs text-slate-500 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
             إغلاق
           </button>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
-          <button
-            type="button"
-            onClick={() => setMode('file')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
-              mode === 'file'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <FileUp className="w-3.5 h-3.5" />
-            <span>رفع ملف (TXT / M3U / JSON)</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
           <button
             type="button"
             onClick={() => setMode('text')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
               mode === 'text'
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <ListPlus className="w-3.5 h-3.5" />
-            <span>لصق نص متعدد</span>
+            <span>لصق حسابات متعددة</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('file')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+              mode === 'file'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>رفع ملف تسجيل دخول</span>
           </button>
           <button
             type="button"
             onClick={() => setMode('url')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
               mode === 'url'
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             <Link2 className="w-3.5 h-3.5" />
-            <span>استخراج من رابط</span>
+            <span>تفكيك رابط كامل</span>
           </button>
         </div>
 
@@ -176,15 +184,45 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {mode === 'text' && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-700">
+                  الصق حسابات IPTV (كل سطر أو كتلة متتالية تمثل سيرفراً مستقلاً)
+                </label>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-md text-slate-700 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-blue-700" />
+                  <span>{fileName ? fileName : 'تحميل من ملف نصي'}</span>
+                  <input
+                    type="file"
+                    accept=".txt,.m3u,.m3u8,.json,.csv,.list,.conf,text/*"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              <textarea
+                rows={8}
+                dir="ltr"
+                value={rawText}
+                onChange={(e) => setRawText(e.target.value)}
+                placeholder={`1) الصيغة المفصولة:\nhttp://vipxtv.net:80 | sabry01006507630 | sabry010023143 | سيرفر 1\n\n2) الروابط الكاملة:\nhttp://host:8080/get.php?username=USER&password=PASS&type=m3u_plus\n\n3) صيغة الأسطر المتتالية:\nhttp://vipxtv.net:80\nusername=sabry01006507630\npassword=sabry010023143`}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+              />
+            </div>
+          )}
+
           {mode === 'file' && (
             <div className="space-y-3">
               <label className="flex flex-col items-center justify-center gap-2 p-6 border-2 border-dashed border-slate-300 hover:border-blue-600 rounded-xl bg-slate-50 cursor-pointer transition-colors">
                 <Upload className="w-6 h-6 text-blue-700" />
                 <span className="text-sm font-semibold text-slate-800">
-                  {fileName ? `تم اختيار: ${fileName}` : 'اختر ملف سيرفرات أو قائمة M3U'}
+                  {fileName
+                    ? `تم اختيار: ${fileName}`
+                    : 'اختر ملف تسجيل دخول أو قائمة قنوات'}
                 </span>
                 <span className="text-xs text-slate-500">
-                  يدعم .txt, .m3u, .m3u8, .json, .csv وأي ملف نصي
+                  يدعم .txt, .csv, .json, .m3u, .m3u8, .conf, .list
                 </span>
                 <input
                   type="file"
@@ -196,29 +234,13 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
 
               {rawText && (
                 <textarea
-                  rows={5}
+                  rows={6}
                   dir="ltr"
                   value={rawText}
                   onChange={(e) => setRawText(e.target.value)}
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
                 />
               )}
-            </div>
-          )}
-
-          {mode === 'text' && (
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-slate-700">
-                الصق سيرفراً أو عدة سيرفرات (روابط M3U، سطور نصية، CSV، أو JSON)
-              </label>
-              <textarea
-                rows={7}
-                dir="ltr"
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder={`مثال 1 (روابط مباشرة):\nhttp://host1:80/get.php?username=u1&password=p1&type=m3u_plus\n\nمثال 2 (نص منسق):\nسيرفر 1: http://host:80 | Username: user1 | Password: pass1\n\nمثال 3 (CSV/Pipe):\nServer Name | http://host:2086 | user2 | pass2 | xtream | 2`}
-                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-              />
             </div>
           )}
 
@@ -230,7 +252,7 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
                 </label>
                 <input
                   type="text"
-                  placeholder="مثال: السيرفر الرئيسي"
+                  placeholder="اتركه فارغاً للتسمية التلقائية من النطاق"
                   value={singleName}
                   onChange={(e) => setSingleName(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
@@ -238,13 +260,13 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  رابط M3U Plus أو Xtream API الكامل
+                  الرابط الكامل (get.php أو player_api.php)
                 </label>
                 <input
                   type="url"
                   dir="ltr"
                   required
-                  placeholder="http://example.com:8080/get.php?username=USER&password=PASS&type=m3u_plus"
+                  placeholder="http://vipxtv.net:80/get.php?username=USER&password=PASS&type=m3u_plus"
                   value={singleUrl}
                   onChange={(e) => setSingleUrl(e.target.value)}
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
@@ -257,27 +279,29 @@ export const ServerImportModal: React.FC<ServerImportModalProps> = ({
           {detectedPlaylistItems.length > 0 ? (
             <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900 space-y-1">
               <div className="font-bold">
-                تم اكتشاف ملف قنوات M3U مباشرة ({detectedPlaylistItems.length} قناة)
+                تم اكتشاف قائمة قنوات M3U مباشرة ({detectedPlaylistItems.length} قناة)
               </div>
               <div>
-                سيتم إنشاء سيرفر مرتبط بهذا الملف واستيراد جميع القنوات وتوحيدها
-                تلقائياً.
+                سيتم إنشاء سيرفر مستقل مرتبط بهذا الملف وحفظ القنوات على دفعات
+                منظمة (400 عملية/دفعة).
               </div>
             </div>
           ) : detectedServers.length > 0 ? (
             <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
               <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                 <Server className="w-4 h-4 text-blue-700" />
-                <span>معاينة السيرفرات المكتشفة ({detectedServers.length})</span>
+                <span className="tabular-nums">
+                  معاينة الحسابات المكتشفة ({detectedServers.length})
+                </span>
               </div>
-              <div className="max-h-40 overflow-y-auto divide-y divide-slate-200 text-xs">
+              <div className="max-h-44 overflow-y-auto divide-y divide-slate-200 text-xs">
                 {detectedServers.map((s) => (
                   <div
                     key={s.id}
                     className="py-1.5 flex items-center justify-between gap-3"
                   >
                     <span className="font-semibold text-slate-900 truncate">
-                      {s.name}
+                      #{s.priority} · {s.name}
                     </span>
                     <span dir="ltr" className="font-mono text-slate-600 truncate">
                       {s.type.toUpperCase()} · {s.baseUrl} · {s.username}

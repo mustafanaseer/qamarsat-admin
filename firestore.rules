@@ -131,10 +131,11 @@ service cloud.firestore {
 
     function isValidChannelStream(data, streamId) {
       return data.keys().hasAll(['id', 'channelId', 'serverId', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'channelId', 'serverId', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy', 'failCount', 'tempDisabledUntil', 'lastError', 'lastCheckedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'channelId', 'serverId', 'serverName', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy', 'failCount', 'tempDisabledUntil', 'lastError', 'lastCheckedAt', 'updatedAt']) &&
         data.id is string && data.id == streamId &&
         isValidId(data.channelId) &&
         isValidId(data.serverId) &&
+        isOptionalString(data, 'serverName', 160) &&
         data.streamUrl is string && data.streamUrl.size() >= 8 && data.streamUrl.size() <= 1024 &&
         data.rawTitle is string && data.rawTitle.size() >= 1 && data.rawTitle.size() <= 200 &&
         data.quality in ['4K', 'FHD', 'HD', 'SD', 'UNKNOWN'] &&
@@ -144,6 +145,20 @@ service cloud.firestore {
         isOptionalString(data, 'tempDisabledUntil', 64) &&
         isOptionalString(data, 'lastError', 500) &&
         isOptionalString(data, 'lastCheckedAt', 64) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVodItem(data, vodId) {
+      return data.keys().hasAll(['id', 'serverId', 'serverName', 'name', 'category', 'logoUrl', 'streamUrl', 'containerExtension', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'serverId', 'serverName', 'name', 'category', 'logoUrl', 'streamUrl', 'containerExtension', 'updatedAt']) &&
+        data.id is string && data.id == vodId &&
+        isValidId(data.serverId) &&
+        data.serverName is string && data.serverName.size() >= 1 && data.serverName.size() <= 160 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        data.logoUrl is string && data.logoUrl.size() <= 1024 &&
+        data.streamUrl is string && data.streamUrl.size() >= 8 && data.streamUrl.size() <= 1024 &&
+        data.containerExtension is string && data.containerExtension.size() >= 1 && data.containerExtension.size() <= 20 &&
         data.updatedAt is timestamp;
     }
 
@@ -315,11 +330,37 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (hasPerm('channels') || hasPerm('logs')) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy',
+          'serverName', 'streamUrl', 'rawTitle', 'quality', 'priorityScore', 'isHealthy',
           'failCount', 'tempDisabledUntil', 'lastError', 'lastCheckedAt', 'updatedAt'
         ]);
 
       allow delete: if isVerifiedUser() && isValidId(streamId) && hasPerm('channels');
+    }
+
+    // VOD Items collection (isolated per serverId)
+    match /vod_items/{vodId} {
+      allow get: if isVerifiedUser() && isValidId(vodId);
+      allow list: if isVerifiedUser();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(vodId) &&
+        isValidVodItem(incoming(), vodId) &&
+        incoming().updatedAt == request.time &&
+        hasPerm('channels') &&
+        exists(/databases/$(database)/documents/servers/$(incoming().serverId));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(vodId) &&
+        isValidVodItem(incoming(), vodId) &&
+        incoming().id == existing().id &&
+        incoming().serverId == existing().serverId &&
+        incoming().updatedAt == request.time &&
+        hasPerm('channels') &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'serverName', 'name', 'category', 'logoUrl', 'streamUrl', 'containerExtension', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(vodId) && hasPerm('channels');
     }
 
     // Failover Events collection

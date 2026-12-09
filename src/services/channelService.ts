@@ -21,6 +21,7 @@ import type {
   FailoverEventRecord,
   ServerRecord,
   StreamQuality,
+  VodItemRecord,
 } from '../domain/types';
 import {
   OperationType,
@@ -28,9 +29,11 @@ import {
   handleFirestoreError,
   toIsoString,
 } from './firebase';
+import { FIRESTORE_BATCH_LIMIT } from './serverService';
 
 const CHANNELS_COL = 'channels';
 const STREAMS_COL = 'channel_streams';
+const VOD_COL = 'vod_items';
 const FAILOVER_COL = 'failover_events';
 
 function mapChannel(id: string, data: Record<string, unknown>): ChannelRecord {
@@ -58,6 +61,7 @@ function mapStream(
     id,
     channelId: String(data.channelId || ''),
     serverId: String(data.serverId || ''),
+    serverName: data.serverName ? String(data.serverName) : undefined,
     streamUrl: String(data.streamUrl || ''),
     rawTitle: String(data.rawTitle || ''),
     quality: (data.quality as StreamQuality) || 'UNKNOWN',
@@ -69,6 +73,20 @@ function mapStream(
       : null,
     lastError: data.lastError ? String(data.lastError) : null,
     lastCheckedAt: data.lastCheckedAt ? String(data.lastCheckedAt) : null,
+    updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
+  };
+}
+
+function mapVodItem(id: string, data: Record<string, unknown>): VodItemRecord {
+  return {
+    id,
+    serverId: String(data.serverId || ''),
+    serverName: String(data.serverName || data.serverId || ''),
+    name: String(data.name || id),
+    category: String(data.category || 'أفلام ومكتبة'),
+    logoUrl: String(data.logoUrl || ''),
+    streamUrl: String(data.streamUrl || ''),
+    containerExtension: String(data.containerExtension || 'mp4'),
     updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
   };
 }
@@ -87,7 +105,7 @@ function mapFailover(
   };
 }
 
-export async function listChannels(maxRows = 250): Promise<ChannelRecord[]> {
+export async function listChannels(maxRows = 2500): Promise<ChannelRecord[]> {
   try {
     const q = query(
       collection(db, CHANNELS_COL),
@@ -104,7 +122,7 @@ export async function listChannels(maxRows = 250): Promise<ChannelRecord[]> {
 }
 
 export async function listAllStreams(
-  maxRows = 500
+  maxRows = 5000
 ): Promise<ChannelStreamRecord[]> {
   try {
     const q = query(collection(db, STREAMS_COL), limit(maxRows));
@@ -114,6 +132,27 @@ export async function listAllStreams(
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, STREAMS_COL);
+  }
+}
+
+export async function listVodItems(
+  maxRows = 1500,
+  serverId?: string
+): Promise<VodItemRecord[]> {
+  try {
+    const q = serverId
+      ? query(
+          collection(db, VOD_COL),
+          where('serverId', '==', serverId),
+          limit(maxRows)
+        )
+      : query(collection(db, VOD_COL), limit(maxRows));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) =>
+      mapVodItem(d.id, d.data() as Record<string, unknown>)
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, VOD_COL);
   }
 }
 
@@ -281,6 +320,7 @@ export async function createManualChannelWithStream(params: {
   category: string;
   logoUrl: string;
   serverId: string;
+  serverName?: string;
   streamUrl: string;
   quality: StreamQuality;
 }): Promise<void> {
@@ -305,6 +345,7 @@ export async function createManualChannelWithStream(params: {
       id: streamId,
       channelId,
       serverId: params.serverId,
+      serverName: (params.serverName || params.serverId).slice(0, MAX_LEN.name),
       streamUrl: params.streamUrl.trim().slice(0, MAX_LEN.url),
       rawTitle: params.name.trim().slice(0, 200),
       quality: params.quality,
@@ -325,7 +366,12 @@ export async function createChannelWithMultipleStreams(params: {
   name: string;
   category: string;
   logoUrl: string;
-  links: Array<{ serverId: string; streamUrl: string; quality: StreamQuality }>;
+  links: Array<{
+    serverId: string;
+    serverName?: string;
+    streamUrl: string;
+    quality: StreamQuality;
+  }>;
 }): Promise<string> {
   const normalizedKey = normalizeChannelName(params.name);
   const channelId = slugifyChannelKey(normalizedKey).slice(0, MAX_LEN.id);
@@ -347,33 +393,113 @@ export async function createChannelWithMultipleStreams(params: {
       { merge: true }
     );
 
-    const batch = writeBatch(db);
-    params.links.forEach((lnk, idx) => {
-      const streamId = `st_${channelId.slice(0, 24)}_${Date.now().toString(36)}_${idx}`.slice(
-        0,
-        MAX_LEN.id
-      );
-      const score = Math.min(100, 72 + QUALITY_RANK[lnk.quality] * 7);
-      batch.set(doc(db, STREAMS_COL, streamId), {
-        id: streamId,
-        channelId,
-        serverId: lnk.serverId,
-        streamUrl: lnk.streamUrl.trim().slice(0, MAX_LEN.url),
-        rawTitle: `${params.name.trim()} ${lnk.quality}`.slice(0, 200),
-        quality: lnk.quality,
-        priorityScore: score,
-        isHealthy: true,
-        failCount: 0,
-        tempDisabledUntil: null,
-        lastError: null,
-        lastCheckedAt: nowIso,
-        updatedAt: serverTimestamp(),
+    for (let start = 0; start < params.links.length; start += FIRESTORE_BATCH_LIMIT) {
+      const chunk = params.links.slice(start, start + FIRESTORE_BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((lnk, offset) => {
+        const idx = start + offset;
+        const streamId = `st_${channelId.slice(0, 24)}_${Date.now().toString(36)}_${idx}`.slice(
+          0,
+          MAX_LEN.id
+        );
+        const score = Math.min(100, 72 + QUALITY_RANK[lnk.quality] * 7);
+        batch.set(doc(db, STREAMS_COL, streamId), {
+          id: streamId,
+          channelId,
+          serverId: lnk.serverId,
+          serverName: (lnk.serverName || lnk.serverId).slice(0, MAX_LEN.name),
+          streamUrl: lnk.streamUrl.trim().slice(0, MAX_LEN.url),
+          rawTitle: `${params.name.trim()} ${lnk.quality}`.slice(0, 200),
+          quality: lnk.quality,
+          priorityScore: score,
+          isHealthy: true,
+          failCount: 0,
+          tempDisabledUntil: null,
+          lastError: null,
+          lastCheckedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        });
       });
-    });
-    await batch.commit();
+      await batch.commit();
+    }
     return channelId;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, CHANNELS_COL);
+  }
+}
+
+export async function deleteServerChannelsAndVod(serverId: string): Promise<{
+  deletedStreams: number;
+  deletedVod: number;
+  deletedChannels: number;
+}> {
+  try {
+    const [streamsSnap, vodSnap] = await Promise.all([
+      getDocs(query(collection(db, STREAMS_COL), where('serverId', '==', serverId))),
+      getDocs(query(collection(db, VOD_COL), where('serverId', '==', serverId))),
+    ]);
+
+    const affectedChannelIds = new Set<string>();
+    streamsSnap.docs.forEach((d) => {
+      const chId = String((d.data() as { channelId?: string }).channelId || '');
+      if (chId) affectedChannelIds.add(chId);
+    });
+
+    // Delete streams belonging to this server in 400-op batches
+    for (let i = 0; i < streamsSnap.docs.length; i += FIRESTORE_BATCH_LIMIT) {
+      const chunk = streamsSnap.docs.slice(i, i + FIRESTORE_BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+
+    // Delete VOD items belonging to this server in 400-op batches
+    for (let i = 0; i < vodSnap.docs.length; i += FIRESTORE_BATCH_LIMIT) {
+      const chunk = vodSnap.docs.slice(i, i + FIRESTORE_BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+
+    // Check remaining streams across other servers to avoid leaving orphan channels
+    let deletedChannels = 0;
+    if (affectedChannelIds.size > 0) {
+      const remainingSnap = await getDocs(
+        query(collection(db, STREAMS_COL), limit(5000))
+      );
+      const stillReferenced = new Set<string>();
+      remainingSnap.docs.forEach((d) => {
+        const chId = String((d.data() as { channelId?: string }).channelId || '');
+        if (chId) stillReferenced.add(chId);
+      });
+
+      const orphanIds = Array.from(affectedChannelIds).filter(
+        (id) => !stillReferenced.has(id)
+      );
+      for (let i = 0; i < orphanIds.length; i += FIRESTORE_BATCH_LIMIT) {
+        const chunk = orphanIds.slice(i, i + FIRESTORE_BATCH_LIMIT);
+        const batch = writeBatch(db);
+        chunk.forEach((id) => batch.delete(doc(db, CHANNELS_COL, id)));
+        await batch.commit();
+      }
+      deletedChannels = orphanIds.length;
+    }
+
+    // Reset channel count on server record (if server doc still exists)
+    await updateDoc(doc(db, 'servers', serverId), {
+      channelCount: 0,
+      lastStatus: 'idle',
+      lastError: null,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
+
+    return {
+      deletedStreams: streamsSnap.docs.length,
+      deletedVod: vodSnap.docs.length,
+      deletedChannels,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, STREAMS_COL);
   }
 }
 
@@ -433,7 +559,8 @@ export async function seedQuickSampleChannels(
             id: streamId,
             channelId,
             serverId: srv.id,
-            streamUrl: `${cleanBase}/live/${encodeURIComponent(srv.username)}/${encodeURIComponent(srv.password)}/${100 + chIdx}.m3u8`.slice(
+            serverName: srv.name.slice(0, MAX_LEN.name),
+            streamUrl: `${cleanBase}/live/${encodeURIComponent(srv.username)}/${encodeURIComponent(srv.password)}/${100 + chIdx}.ts`.slice(
               0,
               MAX_LEN.url
             ),
