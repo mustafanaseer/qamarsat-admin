@@ -18,6 +18,7 @@ import type {
   SubscriptionRecord,
   SubscriptionStatus,
 } from '../domain/types';
+import { bumpCatalogVersion } from './catalogStore';
 import {
   OperationType,
   db,
@@ -108,6 +109,7 @@ export async function saveSubscription(params: {
     } else {
       await updateDoc(doc(db, SUBS_COL, id), payload);
     }
+    await bumpCatalogVersion().catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -117,6 +119,7 @@ export async function deleteSubscription(id: string): Promise<void> {
   const path = `${SUBS_COL}/${id}`;
   try {
     await deleteDoc(doc(db, SUBS_COL, id));
+    await bumpCatalogVersion().catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -206,6 +209,7 @@ export async function saveDevice(params: {
     } else {
       await updateDoc(doc(db, DEVICES_COL, deviceId), payload);
     }
+    await bumpCatalogVersion().catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -229,6 +233,7 @@ export async function quickUpdateDeviceAccess(params: {
       patch.blockReason = params.blockReason.trim().slice(0, MAX_LEN.reason);
 
     await updateDoc(doc(db, DEVICES_COL, params.deviceId), patch);
+    await bumpCatalogVersion().catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -238,6 +243,7 @@ export async function deleteDevice(deviceId: string): Promise<void> {
   const path = `${DEVICES_COL}/${deviceId}`;
   try {
     await deleteDoc(doc(db, DEVICES_COL, deviceId));
+    await bumpCatalogVersion().catch(() => undefined);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

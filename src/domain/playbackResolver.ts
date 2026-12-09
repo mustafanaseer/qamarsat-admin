@@ -1,3 +1,4 @@
+import { detectQuality } from './channelNormalizer';
 import {
   FAILOVER_SCORE_PENALTY,
   FAILOVER_TEMP_DISABLE_SECONDS,
@@ -10,6 +11,7 @@ import type {
   PlaybackCandidate,
   PlaybackManifest,
   ServerRecord,
+  StreamQuality,
 } from './types';
 
 function isTempDisabled(
@@ -19,6 +21,13 @@ function isTempDisabled(
   if (!tempDisabledUntil) return false;
   const untilMs = Date.parse(tempDisabledUntil);
   return Number.isFinite(untilMs) && untilMs > nowMs;
+}
+
+function resolveEffectiveQuality(stream: ChannelStreamRecord): StreamQuality {
+  if (stream.quality && stream.quality !== 'UNKNOWN') {
+    return stream.quality;
+  }
+  return detectQuality(stream.rawTitle, stream.streamUrl);
 }
 
 export function resolvePlaybackCandidates(params: {
@@ -53,6 +62,7 @@ export function resolvePlaybackCandidates(params: {
   const eligible: Array<{
     stream: ChannelStreamRecord;
     server: ServerRecord;
+    effectiveQuality: StreamQuality;
   }> = [];
 
   for (const stream of channelStreams) {
@@ -69,7 +79,11 @@ export function resolvePlaybackCandidates(params: {
       excludedDisabledCount++;
       continue;
     }
-    eligible.push({ stream, server });
+    eligible.push({
+      stream,
+      server,
+      effectiveQuality: resolveEffectiveQuality(stream),
+    });
   }
 
   // Determine Tier 1 primary server: preferredServerId if active/available, otherwise lowest priority number (1 = highest)
@@ -85,27 +99,32 @@ export function resolvePlaybackCandidates(params: {
     primaryServerId = sortedServers[0]?.id ?? null;
   }
 
+  const sortWithinServer = (
+    a: { stream: ChannelStreamRecord; effectiveQuality: StreamQuality },
+    b: { stream: ChannelStreamRecord; effectiveQuality: StreamQuality }
+  ) => {
+    const qDiff = QUALITY_RANK[b.effectiveQuality] - QUALITY_RANK[a.effectiveQuality];
+    if (qDiff !== 0) return qDiff;
+    const pScoreDiff = b.stream.priorityScore - a.stream.priorityScore;
+    if (pScoreDiff !== 0) return pScoreDiff;
+    return a.stream.id.localeCompare(b.stream.id);
+  };
+
   const tier1And2 = eligible
     .filter((e) => e.server.id === primaryServerId)
-    .sort((a, b) => {
-      const qDiff = QUALITY_RANK[b.stream.quality] - QUALITY_RANK[a.stream.quality];
-      if (qDiff !== 0) return qDiff;
-      return b.stream.priorityScore - a.stream.priorityScore;
-    });
+    .sort(sortWithinServer);
 
   const tier3 = eligible
     .filter((e) => e.server.id !== primaryServerId)
     .sort((a, b) => {
       const pDiff = a.server.priority - b.server.priority;
       if (pDiff !== 0) return pDiff;
-      const qDiff = QUALITY_RANK[b.stream.quality] - QUALITY_RANK[a.stream.quality];
-      if (qDiff !== 0) return qDiff;
-      return b.stream.priorityScore - a.stream.priorityScore;
+      return sortWithinServer(a, b);
     });
 
   const candidates: PlaybackCandidate[] = [];
 
-  tier1And2.forEach(({ stream, server }, idx) => {
+  tier1And2.forEach(({ stream, server, effectiveQuality }, idx) => {
     const tier: 1 | 2 = idx === 0 ? 1 : 2;
     candidates.push({
       streamId: stream.id,
@@ -114,7 +133,7 @@ export function resolvePlaybackCandidates(params: {
       serverPriority: server.priority,
       streamUrl: stream.streamUrl,
       rawTitle: stream.rawTitle,
-      quality: stream.quality,
+      quality: effectiveQuality,
       priorityScore: stream.priorityScore,
       tier,
       tierLabel:
@@ -124,7 +143,7 @@ export function resolvePlaybackCandidates(params: {
     });
   });
 
-  tier3.forEach(({ stream, server }) => {
+  tier3.forEach(({ stream, server, effectiveQuality }) => {
     candidates.push({
       streamId: stream.id,
       serverId: server.id,
@@ -132,7 +151,7 @@ export function resolvePlaybackCandidates(params: {
       serverPriority: server.priority,
       streamUrl: stream.streamUrl,
       rawTitle: stream.rawTitle,
-      quality: stream.quality,
+      quality: effectiveQuality,
       priorityScore: stream.priorityScore,
       tier: 3,
       tierLabel: 'سيرفر احتياطي بديل',

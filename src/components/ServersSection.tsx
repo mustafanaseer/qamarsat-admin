@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   CheckCircle2,
   Copy,
@@ -20,6 +22,7 @@ import {
   inspectUpstreamResponseText,
   parseChannelsAuto,
   parseXtreamCategories,
+  parseXtreamSeriesJson,
   parseXtreamVodJson,
 } from '../domain/playlistParser';
 import {
@@ -38,6 +41,7 @@ import {
   saveManyServers,
   saveServer,
   syncParsedItemsToFirestore,
+  syncSeriesItemsToCatalog,
   syncVodItemsToFirestore,
 } from '../services/serverService';
 import { ServerImportModal } from './ServerImportModal';
@@ -64,15 +68,16 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
   const [isNewServer, setIsNewServer] = useState(true);
   const [savingForm, setSavingForm] = useState(false);
 
-  // Per-server Manual JSON / M3U / VOD fallback modal
+  // Per-server Manual JSON / M3U / VOD / Series fallback modal
   const [manualServer, setManualServer] = useState<ServerRecord | null>(null);
-  const [manualMode, setManualMode] = useState<'auto' | 'live' | 'vod'>('auto');
+  const [manualMode, setManualMode] = useState<'auto' | 'live' | 'vod' | 'series'>('auto');
   const [manualCatsText, setManualCatsText] = useState('');
   const [manualText, setManualText] = useState('');
   const [manualFileName, setManualFileName] = useState('');
   const [manualError, setManualError] = useState<string | null>(null);
   const [importingManual, setImportingManual] = useState(false);
   const [copiedApiKey, setCopiedApiKey] = useState<string | null>(null);
+  const [confirmDeleteServerId, setConfirmDeleteServerId] = useState<string | null>(null);
 
   // Bulk IPTV accounts import modal
   const [showImportServersModal, setShowImportServersModal] = useState(false);
@@ -137,12 +142,19 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     setFailedServer(null);
     setFeedback(null);
     try {
-      const { items, vodItems, totalFound, vodFound, truncated } =
-        await fetchServerPlaylistViaProxy(srv, controller.signal);
+      const {
+        items,
+        vodItems,
+        seriesItems,
+        totalFound,
+        vodFound,
+        seriesFound,
+        truncated,
+      } = await fetchServerPlaylistViaProxy(srv, controller.signal);
 
-      if (items.length === 0 && vodItems.length === 0) {
+      if (items.length === 0 && vodItems.length === 0 && seriesItems.length === 0) {
         throw new Error(
-          'لم يتم العثور على قنوات أو مكتبة صالحة في استجابة السيرفر. استخدم نافذة API واللصق اليدوي.'
+          'لم يتم العثور على قنوات أو أفلام أو مسلسلات صالحة في استجابة السيرفر. استخدم نافذة API واللصق اليدوي.'
         );
       }
 
@@ -156,13 +168,21 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
           ? await syncVodItemsToFirestore({ server: srv, items: vodItems })
           : 0;
 
+      const savedSeries =
+        seriesItems.length > 0
+          ? await syncSeriesItemsToCatalog({ server: srv, items: seriesItems })
+          : 0;
+
       await loadServers();
       onServersChanged?.();
       setFeedback(
         `تمت مزامنة ${res.streamsCount} قناة مباشرة (في ${res.channelsCount} قناة موحدة)` +
-          (savedVod > 0 ? ` و ${savedVod} مادة VOD` : '') +
+          (savedVod > 0 ? ` و ${savedVod} فيلم VOD` : '') +
+          (savedSeries > 0 ? ` و ${savedSeries} مسلسل` : '') +
           ` من ${srv.name}` +
-          (truncated ? ` (إجمالي المصدر: ${totalFound} مباشر / ${vodFound} VOD)` : '') +
+          (truncated
+            ? ` (إجمالي المصدر: ${totalFound} مباشر / ${vodFound} VOD / ${seriesFound} مسلسلات)`
+            : '') +
           '.'
       );
     } catch (err) {
@@ -192,12 +212,12 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
     setFailedServer(null);
     setFeedback(null);
     try {
-      const { items, vodItems } = await fetchServerPlaylistFromBrowser(
+      const { items, vodItems, seriesItems } = await fetchServerPlaylistFromBrowser(
         srv,
         controller.signal
       );
-      if (items.length === 0 && vodItems.length === 0) {
-        throw new Error('لم ترجع أي قنوات صالحة من المتصفح.');
+      if (items.length === 0 && vodItems.length === 0 && seriesItems.length === 0) {
+        throw new Error('لم ترجع أي قنوات أو محتوى صالح من المتصفح.');
       }
 
       const res =
@@ -210,11 +230,17 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
           ? await syncVodItemsToFirestore({ server: srv, items: vodItems })
           : 0;
 
+      const savedSeries =
+        seriesItems.length > 0
+          ? await syncSeriesItemsToCatalog({ server: srv, items: seriesItems })
+          : 0;
+
       await loadServers();
       onServersChanged?.();
       setFeedback(
         `تم جلب ${res.streamsCount} قناة مباشرة` +
-          (savedVod > 0 ? ` و ${savedVod} مادة VOD` : '') +
+          (savedVod > 0 ? ` و ${savedVod} فيلم VOD` : '') +
+          (savedSeries > 0 ? ` و ${savedSeries} مسلسل` : '') +
           ` عبر المتصفح وتوحيدها في ${res.channelsCount} قناة.`
       );
     } catch (err) {
@@ -269,26 +295,58 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
       const endpoints = buildServerApiEndpoints(manualServer);
       const trimmed = manualText.replace(/^\uFEFF/, '').trim();
 
-      // Detect whether pasted payload is VOD or Live channels
-      let treatAsVod = manualMode === 'vod';
+      // Detect whether pasted payload is Series, VOD, or Live channels
+      let detectedKind: 'live' | 'vod' | 'series' =
+        manualMode === 'auto' ? 'live' : manualMode;
       if (manualMode === 'auto' && inspection.kind === 'json') {
         try {
           const preview = JSON.parse(trimmed) as unknown;
           const first = Array.isArray(preview) ? preview[0] : null;
-          if (
-            first &&
-            typeof first === 'object' &&
-            ((first as { stream_type?: string }).stream_type === 'movie' ||
-              'container_extension' in first)
-          ) {
-            treatAsVod = true;
+          if (first && typeof first === 'object') {
+            if ('series_id' in first) {
+              detectedKind = 'series';
+            } else if (
+              (first as { stream_type?: string }).stream_type === 'movie' ||
+              'container_extension' in first
+            ) {
+              detectedKind = 'vod';
+            }
           }
         } catch {
           // Handled below
         }
       }
 
-      if (treatAsVod) {
+      if (detectedKind === 'series') {
+        if (inspection.kind !== 'json') {
+          throw new Error('استيراد المسلسلات يتطلب لصق استجابة JSON من get_series.');
+        }
+        const parsedSeriesJson = JSON.parse(trimmed) as unknown;
+        const seriesItems = parseXtreamSeriesJson(
+          parsedSeriesJson,
+          endpoints.cleanBase,
+          manualServer.username,
+          manualServer.password,
+          categoryMap
+        );
+        if (seriesItems.length === 0) {
+          throw new Error('لم يتم العثور على مسلسلات صالحة داخل استجابة JSON.');
+        }
+        const savedCount = await syncSeriesItemsToCatalog({
+          server: manualServer,
+          items: seriesItems,
+        });
+        setManualServer(null);
+        setManualText('');
+        setManualCatsText('');
+        setManualFileName('');
+        await loadServers();
+        onServersChanged?.();
+        setFeedback(`تم استيراد ${savedCount} مسلسل إلى مكتبة ${manualServer.name}.`);
+        return;
+      }
+
+      if (detectedKind === 'vod') {
         if (inspection.kind !== 'json') {
           throw new Error('استيراد مكتبة الأفلام (VOD) يتطلب لصق استجابة JSON من get_vod_streams.');
         }
@@ -313,7 +371,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
         setManualFileName('');
         await loadServers();
         onServersChanged?.();
-        setFeedback(`تم استيراد ${savedCount} مادة إلى مكتبة VOD الخاصة بـ ${manualServer.name}.`);
+        setFeedback(`تم استيراد ${savedCount} فيلم إلى مكتبة VOD الخاصة بـ ${manualServer.name}.`);
         return;
       }
 
@@ -448,12 +506,30 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
   const handleDelete = async (srv: ServerRecord) => {
     setError(null);
     try {
-      await deleteServer(srv.id);
+      const wiped = await deleteServer(srv.id);
+      setConfirmDeleteServerId(null);
       await loadServers();
       onServersChanged?.();
-      setFeedback(`تم حذف ${srv.name}.`);
+      setFeedback(
+        `تم مسح السيرفر "${srv.name}" وبيانات دخوله بالكامل (${wiped.deletedStreams} رابط مباشر، ${wiped.deletedVod} فيلم، ${wiped.deletedSeries} مسلسل) وتسجيله كمحذوف في ملف قمر سات.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر حذف السيرفر.');
+    }
+  };
+
+  const handleAdjustPriority = async (srv: ServerRecord, delta: number) => {
+    setError(null);
+    try {
+      await saveServer({
+        ...srv,
+        priority: Math.max(1, Math.min(1000, srv.priority + delta)),
+        isNew: false,
+      });
+      await loadServers();
+      onServersChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تغيير أولوية السيرفر.');
     }
   };
 
@@ -609,7 +685,25 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                   return (
                     <tr key={srv.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-4 font-mono tabular-nums font-semibold text-slate-900">
-                        #{srv.priority}
+                        <div className="inline-flex items-center gap-1">
+                          <span>#{srv.priority}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleAdjustPriority(srv, -1)}
+                            aria-label={`رفع أولوية ${srv.name}`}
+                            className="p-0.5 text-slate-400 hover:text-blue-700 cursor-pointer"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAdjustPriority(srv, 1)}
+                            aria-label={`خفض أولوية ${srv.name}`}
+                            className="p-0.5 text-slate-400 hover:text-blue-700 cursor-pointer"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </div>
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="font-semibold text-slate-900">
@@ -672,7 +766,9 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                             ·
                           </span>
                           <span className="text-slate-600 tabular-nums">
-                            {srv.channelCount ?? 0} رابط
+                            {srv.channelCount ?? 0} مباشر
+                            {(srv.vodCount ?? 0) > 0 ? ` · ${srv.vodCount} VOD` : ''}
+                            {(srv.seriesCount ?? 0) > 0 ? ` · ${srv.seriesCount} مسلسل` : ''}
                           </span>
                         </div>
                         {srv.lastError && (
@@ -751,14 +847,33 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(srv)}
-                            aria-label={`حذف ${srv.name}`}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteServerId === srv.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDelete(srv)}
+                                className="px-2 py-1 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded cursor-pointer whitespace-nowrap"
+                              >
+                                تأكيد مسح السيرفر بالكامل
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteServerId(null)}
+                                className="px-2 py-1 text-xs bg-white border border-slate-200 text-slate-700 rounded cursor-pointer"
+                              >
+                                إلغاء
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteServerId(srv.id)}
+                              aria-label={`مسح ${srv.name} بالكامل`}
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -956,7 +1071,7 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                 <p className="text-xs text-slate-500 mt-1">
                   عند حظر المتصفح للاتصال المباشر (Mixed Content HTTPS إلى HTTP أو
                   CORS أو صفحة HTML)، افتح رابط API في نافذة جديدة وانسخ النص ثم
-                  الصقه أدناه ليُحلل محلياً ويُحفظ بدفعات 400.
+                  الصقه أدناه ليُحلل محلياً ويُحفظ فوراً دون الاعتماد على Firebase.
                 </p>
               </div>
               <button
@@ -989,6 +1104,16 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                     key: 'vod',
                     label: 'مكتبة الأفلام (get_vod_streams)',
                     url: manualEndpoints.vodStreamsUrl,
+                  },
+                  {
+                    key: 'series',
+                    label: 'المسلسلات (get_series)',
+                    url: manualEndpoints.seriesUrl,
+                  },
+                  {
+                    key: 'series_cats',
+                    label: 'تصنيفات المسلسلات (get_series_categories)',
+                    url: manualEndpoints.seriesCategoriesUrl,
                   },
                   {
                     key: 'm3u',
@@ -1034,12 +1159,13 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
 
             <form onSubmit={handleManualImport} className="space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
                   {(
                     [
                       { id: 'auto', label: 'اكتشاف تلقائي' },
                       { id: 'live', label: 'قنوات مباشرة (Live / M3U)' },
-                      { id: 'vod', label: 'مكتبة الأفلام (VOD)' },
+                      { id: 'vod', label: 'أفلام (VOD)' },
+                      { id: 'series', label: 'مسلسلات (Series)' },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -1116,8 +1242,8 @@ export const ServersSection: React.FC<ServersSectionProps> = ({
                   className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg cursor-pointer"
                 >
                   {importingManual
-                    ? 'جاري التحليل والحفظ في Firestore...'
-                    : 'تحليل وحفظ في قاعدة البيانات'}
+                    ? 'جاري التحليل والحفظ...'
+                    : 'تحليل وحفظ محلياً (مجهز لقمر سات)'}
                 </button>
               </div>
             </form>

@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   detectQuality,
   normalizeChannelName,
+  normalizeLogoUrl,
+  redactCredentialsInUrl,
   slugifyChannelKey,
 } from '../channelNormalizer';
 import {
@@ -11,8 +13,19 @@ import {
   parseChannelsAuto,
   parseM3UPlaylist,
   parseXtreamJson,
+  parseXtreamSeriesJson,
   parseXtreamVodJson,
 } from '../playlistParser';
+import {
+  buildProtectedCredentialsBundle,
+  buildQamarSatManifest,
+  buildSplitQamarSatExports,
+} from '../qamarManifestBuilder';
+import {
+  migrateLegacyPublicManifest,
+  serializeVerifiedJson,
+  validateQamarSatManifest,
+} from '../qamarManifestValidator';
 import {
   normalizeUpstreamUrl,
   parseServerFromUrl,
@@ -22,15 +35,21 @@ import {
   computeFailoverImpact,
   resolvePlaybackCandidates,
 } from '../playbackResolver';
-import { evaluateDeviceAccess } from '../deviceAccessEvaluator';
+import {
+  clampDeviceExpiration,
+  evaluateDeviceAccess,
+} from '../deviceAccessEvaluator';
 import { canModifyAdminTarget, getEffectivePermissions } from '../rbac';
 import type {
   AdminRecord,
   ChannelRecord,
   ChannelStreamRecord,
   DeviceRecord,
+  SeriesItemRecord,
   ServerRecord,
   SubscriptionRecord,
+  TombstoneRecord,
+  VodItemRecord,
 } from '../types';
 
 test('normalizeChannelName unifies prefixes, qualities, symbols, and Arabic variants', () => {
@@ -442,5 +461,535 @@ http://s1.test/live/aljazeera.m3u8
   assert.equal(items[1].quality, 'FHD');
   assert.equal(items[2].cleanName, 'aljazeera');
 });
+
+test('parseXtreamSeriesJson builds series info endpoints and category mapping', () => {
+  const series = parseXtreamSeriesJson(
+    [
+      {
+        series_id: 404,
+        name: 'Breaking Bad',
+        category_id: 9,
+        cover: 'https://img.example/bb.jpg',
+        rating: '9.5',
+      },
+      {
+        series_id: 405,
+        name: 'get.php',
+      },
+    ],
+    'http://vipxtv.net:80/',
+    'u1',
+    'p1',
+    { '9': 'مسلسلات أجنبية' }
+  );
+  assert.equal(series.length, 1);
+  assert.equal(series[0].seriesId, '404');
+  assert.equal(series[0].category, 'مسلسلات أجنبية');
+  assert.equal(series[0].rating, '9.5');
+  assert.equal(
+    series[0].infoUrl,
+    'http://vipxtv.net:80/player_api.php?username=u1&password=p1&action=get_series_info&series_id=404'
+  );
+});
+
+test('buildQamarSatManifest emits version, active servers/channels/VOD/series, devices, and deletion tombstones', () => {
+  const nowMs = Date.parse('2026-12-09T12:00:00Z');
+  const servers: ServerRecord[] = [
+    {
+      id: 'srv_active',
+      name: 'Main Server',
+      baseUrl: 'http://vipxtv.net',
+      username: 'u1',
+      password: 'p1',
+      type: 'xtream',
+      priority: 1,
+      isActive: true,
+      lastSyncAt: '2026-12-09T10:00:00Z',
+      lastStatus: 'online',
+      failCount: 0,
+      tempDisabledUntil: null,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const channels: ChannelRecord[] = [
+    {
+      id: 'ch_1',
+      name: 'beIN Sports 1',
+      normalizedKey: 'bein sports 1',
+      category: 'رياضة',
+      logoUrl: '',
+      preferredServerId: 'srv_active',
+      isActive: true,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const streams: ChannelStreamRecord[] = [
+    {
+      id: 'st_1',
+      channelId: 'ch_1',
+      serverId: 'srv_active',
+      serverName: 'Main Server',
+      streamUrl: 'http://vipxtv.net/live/u1/p1/10.ts',
+      rawTitle: 'beIN Sports 1 FHD',
+      quality: 'FHD',
+      priorityScore: 90,
+      isHealthy: true,
+      lastError: null,
+      lastCheckedAt: null,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const vodItems: VodItemRecord[] = [
+    {
+      id: 'vod_1',
+      serverId: 'srv_active',
+      serverName: 'Main Server',
+      name: 'Movie 1',
+      category: 'أفلام',
+      logoUrl: '',
+      streamUrl: 'http://vipxtv.net/movie/u1/p1/55.mp4',
+      containerExtension: 'mp4',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const seriesItems: SeriesItemRecord[] = [
+    {
+      id: 'ser_1',
+      serverId: 'srv_active',
+      serverName: 'Main Server',
+      seriesId: '404',
+      name: 'Series 1',
+      category: 'مسلسلات',
+      coverUrl: '',
+      infoUrl: 'http://vipxtv.net/player_api.php?username=u1&password=p1&action=get_series_info&series_id=404',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const tombstones: TombstoneRecord[] = [
+    {
+      id: 'srv_deleted',
+      kind: 'server',
+      serverId: 'srv_deleted',
+      status: 'deleted',
+      deletedAt: '2026-12-09T11:00:00Z',
+    },
+    {
+      id: 'ch_removed',
+      kind: 'channel',
+      serverId: 'srv_active',
+      status: 'deleted',
+      deletedAt: '2026-12-09T11:05:00Z',
+    },
+    // Re-added channel ch_1 should automatically be excluded from deletedItemIds
+    {
+      id: 'ch_1',
+      kind: 'channel',
+      serverId: 'srv_active',
+      status: 'deleted',
+      deletedAt: '2026-12-09T09:00:00Z',
+    },
+  ];
+  const subscriptions: SubscriptionRecord[] = [
+    {
+      id: 'sub_1',
+      label: 'VIP',
+      planType: 'annual',
+      maxDevices: 2,
+      startsAt: '2026-01-01T00:00:00Z',
+      expiresAt: '2027-01-01T00:00:00Z',
+      status: 'active',
+      notes: '',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const devices: DeviceRecord[] = [
+    {
+      deviceId: 'dev_ok',
+      deviceName: 'Qamar Box 1',
+      platform: 'Android TV',
+      model: 'Xiaomi',
+      subscriptionId: 'sub_1',
+      status: 'active',
+      expiresAt: '2027-01-01T00:00:00Z',
+      blockReason: '',
+      lastSeenAt: null,
+      createdAt: '2026-12-09T08:00:00Z',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+
+  const manifest = buildQamarSatManifest({
+    version: 7,
+    servers,
+    channels,
+    streams,
+    vodItems,
+    seriesItems,
+    tombstones,
+    devices,
+    subscriptions,
+    nowMs,
+  });
+
+  assert.equal(manifest.app, 'qamar_sat');
+  assert.equal(manifest.version, 7);
+  assert.equal(manifest.credentialsSeparated, true);
+  assert.equal(manifest.servers.length, 1);
+  assert.equal(manifest.servers[0].host, 'http://vipxtv.net');
+  assert.equal(manifest.servers[0].credentialsProtected, true);
+  assert.equal('username' in (manifest.servers[0] as unknown as Record<string, unknown>), false);
+  assert.equal('password' in (manifest.servers[0] as unknown as Record<string, unknown>), false);
+  assert.equal('endpoints' in (manifest.servers[0] as unknown as Record<string, unknown>), false);
+  assert.equal(manifest.channels.length, 1);
+  assert.equal(manifest.channels[0].streams[0].streamUrl.includes('PROTECTED'), true);
+  assert.equal(manifest.vodItems.length, 1);
+  assert.equal(manifest.vodItems[0].streamUrl.includes('PROTECTED'), true);
+  assert.equal(manifest.seriesItems.length, 1);
+  assert.equal(manifest.seriesItems[0].infoUrl.includes('PROTECTED'), true);
+  assert.deepEqual(manifest.deletedServerIds, ['srv_deleted']);
+  assert.deepEqual(manifest.deletedItemIds, ['ch_removed']);
+  assert.equal(manifest.summary.approvedDevicesCount, 1);
+
+  const protectedBundle = buildProtectedCredentialsBundle({
+    version: 7,
+    servers,
+    streams,
+    vodItems,
+    seriesItems,
+    nowMs,
+  });
+  assert.equal(protectedBundle.servers[0].username, 'u1');
+  assert.equal(protectedBundle.servers[0].password, 'p1');
+  assert.equal(
+    protectedBundle.servers[0].endpoints.seriesUrl.includes('action=get_series'),
+    true
+  );
+  assert.equal(protectedBundle.streamUrlsById['st_1'], 'http://vipxtv.net/live/u1/p1/10.ts');
+  assert.equal(protectedBundle.vodUrlsById['vod_1'], 'http://vipxtv.net/movie/u1/p1/55.mp4');
+});
+
+test('clampDeviceExpiration and evaluateDeviceAccess prevent device.expiresAt from exceeding subscription.expiresAt', () => {
+  const clamped = clampDeviceExpiration(
+    '2028-05-01T00:00:00.000Z',
+    '2027-01-01T00:00:00.000Z'
+  );
+  assert.equal(clamped.wasClamped, true);
+  assert.equal(clamped.expiresAt, '2027-01-01T00:00:00.000Z');
+
+  const sub: SubscriptionRecord = {
+    id: 'sub_cap',
+    label: 'باقة سنوية',
+    planType: 'annual',
+    maxDevices: 3,
+    startsAt: '2026-01-01T00:00:00.000Z',
+    expiresAt: '2027-01-01T00:00:00.000Z',
+    status: 'active',
+    notes: '',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  };
+  const devExceeding: DeviceRecord = {
+    deviceId: 'dev_cap',
+    deviceName: 'Bedroom TV',
+    platform: 'Android TV',
+    model: 'MiBox',
+    subscriptionId: 'sub_cap',
+    status: 'active',
+    expiresAt: '2029-12-31T23:59:59.000Z',
+    blockReason: '',
+    lastSeenAt: null,
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+  };
+
+  const evalRes = evaluateDeviceAccess({
+    device: devExceeding,
+    subscription: sub,
+    activeDevicesInSubscriptionCount: 1,
+    nowMs: Date.parse('2026-12-09T12:00:00Z'),
+  });
+  assert.equal(evalRes.allowed, true);
+  assert.equal(evalRes.clampedBySubscription, true);
+  assert.equal(evalRes.expiresAt, sub.expiresAt);
+});
+
+test('validateQamarSatManifest detects credential leaks & expiration conflicts while verifying split JSON round-trip', () => {
+  const nowMs = Date.parse('2026-12-09T12:00:00Z');
+  const servers: ServerRecord[] = [
+    {
+      id: 'srv_sec',
+      name: 'VIP Server',
+      baseUrl: 'http://vipxtv.net:8080',
+      username: 'secretUser99',
+      password: 'secretPassWord88',
+      type: 'xtream',
+      priority: 1,
+      isActive: true,
+      lastSyncAt: null,
+      lastStatus: 'online',
+      failCount: 0,
+      tempDisabledUntil: null,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const channels: ChannelRecord[] = [
+    {
+      id: 'ch_nolink_logo',
+      name: 'Channel B',
+      normalizedKey: 'channel b',
+      category: 'ترفيه',
+      logoUrl: 'null',
+      preferredServerId: 'srv_sec',
+      isActive: true,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+    {
+      id: 'ch_with_logo',
+      name: 'Channel A',
+      normalizedKey: 'channel a',
+      category: 'ترفيه',
+      logoUrl: 'https://cdn.example/logo.png',
+      preferredServerId: 'srv_sec',
+      isActive: true,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const streams: ChannelStreamRecord[] = [
+    {
+      id: 'st_unknown_url',
+      channelId: 'ch_nolink_logo',
+      serverId: 'srv_sec',
+      streamUrl: 'http://vipxtv.net:8080/live/secretUser99/secretPassWord88/500.ts',
+      rawTitle: 'Channel B',
+      quality: 'UNKNOWN',
+      priorityScore: 70,
+      isHealthy: true,
+      lastError: null,
+      lastCheckedAt: null,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+    {
+      id: 'st_hinted_1080',
+      channelId: 'ch_with_logo',
+      serverId: 'srv_sec',
+      streamUrl: 'http://vipxtv.net:8080/live/secretUser99/secretPassWord88/1080p/501.ts',
+      rawTitle: 'Channel A',
+      quality: 'UNKNOWN',
+      priorityScore: 75,
+      isHealthy: true,
+      lastError: null,
+      lastCheckedAt: null,
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const subscriptions: SubscriptionRecord[] = [
+    {
+      id: 'sub_1',
+      label: 'Standard',
+      planType: 'monthly',
+      maxDevices: 2,
+      startsAt: '2026-12-01T00:00:00Z',
+      expiresAt: '2026-12-31T23:59:59Z',
+      status: 'active',
+      notes: '',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+  const devices: DeviceRecord[] = [
+    {
+      deviceId: 'dev_over',
+      deviceName: 'TV Over',
+      platform: 'Android',
+      model: 'TV',
+      subscriptionId: 'sub_1',
+      status: 'active',
+      expiresAt: '2028-01-01T00:00:00Z',
+      blockReason: '',
+      lastSeenAt: null,
+      createdAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-09T10:00:00Z',
+    },
+  ];
+
+  const manifest = buildQamarSatManifest({
+    version: 12,
+    servers,
+    channels,
+    streams,
+    vodItems: [],
+    seriesItems: [],
+    tombstones: [],
+    devices,
+    subscriptions,
+    nowMs,
+  });
+
+  // Channel A (valid logo + inferred FHD from /1080p/) sorts before Channel B ('null' logo + UNKNOWN)
+  assert.equal(manifest.channels[0].id, 'ch_with_logo');
+  assert.equal(manifest.channels[0].streams[0].quality, 'FHD');
+  assert.equal(manifest.channels[1].logoUrl, '');
+
+  const validation = validateQamarSatManifest(manifest, servers);
+  assert.equal(validation.valid, true);
+  assert.equal(validation.roundTripVerified, true);
+  assert.equal(validation.stats.leakedCredentialMatchesCount, 0);
+  assert.equal(validation.stats.expirationConflictsCount, 0);
+  assert.equal(validation.stats.clampedDevicesCount, 1);
+  assert.equal(validation.stats.emptyLogoCount, 1);
+  assert.equal(validation.stats.unknownQualityCount, 1);
+
+  // Split exports & JSON.parse round-trip
+  const split = buildSplitQamarSatExports(manifest);
+  const coreJson = serializeVerifiedJson(split.core, false);
+  const streamsJson = serializeVerifiedJson(split.channelsAndStreams, false);
+  const libraryJson = serializeVerifiedJson(split.library, false);
+  assert.equal(coreJson.verified, true);
+  assert.equal(streamsJson.verified, true);
+  assert.equal(libraryJson.verified, true);
+  assert.equal(coreJson.parsed.part, 'core');
+  assert.equal(streamsJson.parsed.channelsCount, 2);
+
+  // Force a credential leak into a tampered manifest copy and ensure validator blocks it
+  const tampered = JSON.parse(JSON.stringify(manifest)) as typeof manifest;
+  tampered.channels[0].streams[0].streamUrl =
+    'http://vipxtv.net:8080/live/secretUser99/secretPassWord88/501.ts';
+  const failedValidation = validateQamarSatManifest(tampered, servers);
+  assert.equal(failedValidation.valid, false);
+  assert.ok(failedValidation.stats.leakedCredentialMatchesCount > 0);
+});
+
+test('detectQuality URL fallback, normalizeLogoUrl, and redactCredentialsInUrl work cleanly', () => {
+  assert.equal(detectQuality('News Channel', 'http://cdn.test/hls/720p/live.m3u8'), 'HD');
+  assert.equal(normalizeLogoUrl('null'), '');
+  assert.equal(normalizeLogoUrl('https://img.test/a.png'), 'https://img.test/a.png');
+  const redacted = redactCredentialsInUrl(
+    'http://host.test:80/live/myUser/myPass/123.ts',
+    'myUser',
+    'myPass'
+  );
+  assert.equal(redacted.includes('myUser'), false);
+  assert.equal(redacted.includes('myPass'), false);
+});
+
+test('migrateLegacyPublicManifest sanitizes legacy v5 manifest credentials and clamps device expirations', () => {
+  const legacyRaw = {
+    app: 'qamar_sat',
+    schemaVersion: 2,
+    version: 5,
+    updatedAt: '2026-12-09T17:53:37.513Z',
+    summary: {
+      activeServersCount: 1,
+      activeChannelsCount: 1,
+      activeStreamsCount: 1,
+      vodCount: 0,
+      seriesCount: 0,
+      deletedServersCount: 0,
+      deletedItemsCount: 0,
+      approvedSubscriptionsCount: 1,
+      approvedDevicesCount: 1,
+    },
+    authSummary: {
+      subscriptions: [
+        {
+          id: 'sub_1',
+          label: 'سنوي',
+          planType: 'عائلي',
+          status: 'active',
+          maxDevices: 5,
+          startsAt: '2026-12-09T02:55:24.671Z',
+          expiresAt: '2027-12-09T02:55:24.671Z',
+          updatedAt: '2026-12-09T03:35:46.400Z',
+        },
+      ],
+      devices: [
+        {
+          allowed: true,
+          reasonCode: 'ALLOWED',
+          userMessage: 'ok',
+          deviceId: 'dev_1',
+          deviceStatus: 'active',
+          expiresAt: '2027-12-31T23:59:59.000Z',
+          blockReason: '',
+          paywallRequired: false,
+          subscriptionId: 'sub_1',
+          subscriptionStatus: 'active',
+          maxDevices: 5,
+          deviceName: 'TV',
+          platform: 'android',
+          model: 'Box',
+          rawStatus: 'active',
+        },
+      ],
+    },
+    servers: [
+      {
+        serverId: 'srv_1',
+        name: 'VIP',
+        status: 'active',
+        type: 'xtream',
+        priority: 1,
+        baseUrl: 'http://vipxtv.net',
+        username: 'secretUserLegacy',
+        password: 'secretPassLegacy',
+        m3uUrl: 'http://vipxtv.net/get.php?username=secretUserLegacy&password=secretPassLegacy',
+        endpoints: {
+          liveCategoriesUrl: 'http://vipxtv.net/player_api.php?username=secretUserLegacy&password=secretPassLegacy&action=get_live_categories',
+          liveStreamsUrl: '',
+          vodCategoriesUrl: '',
+          vodStreamsUrl: '',
+          seriesCategoriesUrl: '',
+          seriesUrl: '',
+          m3uUrl: '',
+        },
+        channelCount: 1,
+        vodCount: 0,
+        seriesCount: 0,
+        updatedAt: '2026-12-09T17:53:37.368Z',
+      },
+    ],
+    channels: [
+      {
+        id: 'ch_1',
+        name: 'Channel 1',
+        normalizedKey: 'channel 1',
+        category: 'Sports',
+        logoUrl: '',
+        preferredServerId: 'srv_1',
+        status: 'active',
+        updatedAt: '2026-12-09T17:53:37.368Z',
+        streams: [
+          {
+            id: 'st_1',
+            serverId: 'srv_1',
+            serverName: 'VIP',
+            streamUrl: 'http://vipxtv.net/live/secretUserLegacy/secretPassLegacy/123.ts',
+            rawTitle: 'Channel 1 FHD',
+            quality: 'FHD',
+            priorityScore: 90,
+            isHealthy: true,
+          },
+        ],
+      },
+    ],
+    vodItems: [],
+    seriesItems: [],
+    deletedServerIds: [],
+    deletedItemIds: [],
+    tombstones: [],
+  };
+
+  const migrated = migrateLegacyPublicManifest(legacyRaw);
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.publicManifest.authSummary.devices[0].expiresAt, '2027-12-09T02:55:24.671Z');
+  assert.equal(migrated.publicManifest.authSummary.devices[0].clampedBySubscription, true);
+  assert.equal('username' in (migrated.publicManifest.servers[0] as unknown as Record<string, unknown>), false);
+  assert.ok(migrated.extractedCredentials);
+  assert.equal(migrated.extractedCredentials.servers[0].username, 'secretUserLegacy');
+
+  const check = validateQamarSatManifest(migrated.publicManifest);
+  assert.equal(check.valid, true);
+  assert.equal(check.stats.expirationConflictsCount, 0);
+  assert.equal(check.stats.leakedCredentialMatchesCount, 0);
+});
+
 
 

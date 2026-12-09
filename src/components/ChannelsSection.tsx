@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  Clapperboard,
   Copy,
   Film,
   Plus,
@@ -22,15 +23,21 @@ import type {
   ChannelRecord,
   ChannelStreamRecord,
   ParsedPlaylistItem,
+  SeriesItemRecord,
   ServerRecord,
   StreamQuality,
   VodItemRecord,
 } from '../domain/types';
 import {
   createChannelWithMultipleStreams,
+  deleteChannel,
+  deleteSeriesItem,
   deleteServerChannelsAndVod,
+  deleteStream,
+  deleteVodItem,
   listAllStreams,
   listChannels,
+  listSeriesItems,
   listVodItems,
   recordFailoverReport,
   resetStreamHealth,
@@ -48,22 +55,26 @@ export const ChannelsSection: React.FC = () => {
   const [channels, setChannels] = useState<ChannelRecord[]>([]);
   const [streams, setStreams] = useState<ChannelStreamRecord[]>([]);
   const [vodItems, setVodItems] = useState<VodItemRecord[]>([]);
+  const [seriesItems, setSeriesItems] = useState<SeriesItemRecord[]>([]);
   const [servers, setServers] = useState<ServerRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Per-server isolation filter + view tab (Live vs VOD)
+  // Per-server isolation filter + view tab (Live vs VOD vs Series)
   const [selectedServerId, setSelectedServerId] = useState<string>('ALL');
-  const [viewKind, setViewKind] = useState<'live' | 'vod'>('live');
+  const [viewKind, setViewKind] = useState<'live' | 'vod' | 'series'>('live');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
 
-  // Inline confirm for deleting all channels of a specific server
+  // Inline confirms (never window.confirm)
   const [confirmDeleteServerId, setConfirmDeleteServerId] = useState<string | null>(
     null
   );
+  const [confirmDeleteChannelId, setConfirmDeleteChannelId] = useState<
+    string | null
+  >(null);
   const [deletingServerChannels, setDeletingServerChannels] = useState(false);
 
   // Clipboard copy feedback
@@ -83,16 +94,18 @@ export const ChannelsSection: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [chRows, stRows, vodRows, srvRows] = await Promise.all([
-        listChannels(2500),
-        listAllStreams(5000),
-        listVodItems(1500),
+      const [chRows, stRows, vodRows, serRows, srvRows] = await Promise.all([
+        listChannels(15000),
+        listAllStreams(30000),
+        listVodItems(20000),
+        listSeriesItems(20000),
         listServers(),
       ]);
       if (reqId !== sessionRef.current) return;
       setChannels(chRows);
       setStreams(stRows);
       setVodItems(vodRows);
+      setSeriesItems(serRows);
       setServers(srvRows);
       if (!selectedChannelId && chRows[0]) setSelectedChannelId(chRows[0].id);
     } catch (err) {
@@ -154,11 +167,20 @@ export const ChannelsSection: React.FC = () => {
     return vodItems.filter((v) => v.serverId === selectedServerId);
   }, [vodItems, selectedServerId]);
 
+  const scopedSeriesItems = useMemo(() => {
+    if (selectedServerId === 'ALL') return seriesItems;
+    return seriesItems.filter((s) => s.serverId === selectedServerId);
+  }, [seriesItems, selectedServerId]);
+
   const categories = useMemo(() => {
     const set = new Set<string>();
     if (viewKind === 'vod') {
       scopedVodItems.forEach((v) => {
         if (v.category) set.add(v.category);
+      });
+    } else if (viewKind === 'series') {
+      scopedSeriesItems.forEach((s) => {
+        if (s.category) set.add(s.category);
       });
     } else {
       serverIsolatedChannels.forEach((c) => {
@@ -166,7 +188,7 @@ export const ChannelsSection: React.FC = () => {
       });
     }
     return Array.from(set).sort();
-  }, [viewKind, serverIsolatedChannels, scopedVodItems]);
+  }, [viewKind, serverIsolatedChannels, scopedVodItems, scopedSeriesItems]);
 
   // Keep category selection valid when switching servers
   useEffect(() => {
@@ -203,6 +225,20 @@ export const ChannelsSection: React.FC = () => {
       );
     });
   }, [scopedVodItems, searchTerm, selectedCategory]);
+
+  const filteredSeriesItems = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return scopedSeriesItems.filter((s) => {
+      if (selectedCategory !== 'ALL' && s.category !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.category.toLowerCase().includes(q)
+      );
+    });
+  }, [scopedSeriesItems, searchTerm, selectedCategory]);
 
   // Automatically keep selected channel within filtered list when switching servers
   useEffect(() => {
@@ -383,7 +419,7 @@ export const ChannelsSection: React.FC = () => {
       await loadData();
       const srvName = serverMap.get(serverId)?.name || serverId;
       setFeedback(
-        `تم حذف ${res.deletedStreams} رابط بث و ${res.deletedVod} مادة VOD (${res.deletedChannels} قناة يتيمة) من ${srvName}.`
+        `تم حذف ${res.deletedStreams} رابط بث و ${res.deletedVod} فيلم VOD و ${res.deletedSeries} مسلسل (${res.deletedChannels} قناة يتيمة) من ${srvName} وتسجيلها في قائمة المحذوفات.`
       );
     } catch (err) {
       setError(
@@ -391,6 +427,56 @@ export const ChannelsSection: React.FC = () => {
       );
     } finally {
       setDeletingServerChannels(false);
+    }
+  };
+
+  const handleDeleteSingleChannel = async (ch: ChannelRecord) => {
+    setError(null);
+    try {
+      const scoped = selectedServerId !== 'ALL' ? selectedServerId : undefined;
+      const res = await deleteChannel(ch.id, scoped);
+      setConfirmDeleteChannelId(null);
+      await loadData();
+      setFeedback(
+        res.deletedChannel
+          ? `تم حذف القناة "${ch.name}" (${res.deletedStreams} رابط) وإضافتها إلى deletedItemIds في ملف قمر سات.`
+          : `تم حذف رابط القناة "${ch.name}" من السيرفر المحدد وتسجيله في المحذوفات.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حذف القناة.');
+    }
+  };
+
+  const handleDeleteSingleStream = async (st: ChannelStreamRecord) => {
+    setError(null);
+    try {
+      await deleteStream(st.id);
+      await loadData();
+      setFeedback('تم حذف رابط البث وتسجيل معرّفه في المحذوفات.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حذف رابط البث.');
+    }
+  };
+
+  const handleDeleteSingleVod = async (vod: VodItemRecord) => {
+    setError(null);
+    try {
+      await deleteVodItem(vod.id);
+      await loadData();
+      setFeedback(`تم حذف "${vod.name}" وتسجيل معرّفه في المحذوفات.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حذف المادة.');
+    }
+  };
+
+  const handleDeleteSingleSeries = async (ser: SeriesItemRecord) => {
+    setError(null);
+    try {
+      await deleteSeriesItem(ser.id);
+      await loadData();
+      setFeedback(`تم حذف المسلسل "${ser.name}" وتسجيل معرّفه في المحذوفات.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حذف المسلسل.');
     }
   };
 
@@ -471,7 +557,7 @@ export const ChannelsSection: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Live vs VOD switcher */}
+            {/* Live vs VOD vs Series switcher */}
             <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
               <button
                 type="button"
@@ -498,7 +584,21 @@ export const ChannelsSection: React.FC = () => {
               >
                 <Film className="w-3.5 h-3.5" />
                 <span className="tabular-nums">
-                  VOD ({scopedVodItems.length})
+                  أفلام VOD ({scopedVodItems.length})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewKind('series')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                  viewKind === 'series'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Clapperboard className="w-3.5 h-3.5" />
+                <span className="tabular-nums">
+                  مسلسلات ({scopedSeriesItems.length})
                 </span>
               </button>
             </div>
@@ -516,7 +616,7 @@ export const ChannelsSection: React.FC = () => {
                   >
                     {deletingServerChannels
                       ? 'جاري الحذف...'
-                      : `تأكيد حذف قنوات ${activeServerRecord.name}`}
+                      : `تأكيد حذف محتوى ${activeServerRecord.name}`}
                   </button>
                   <button
                     type="button"
@@ -546,11 +646,13 @@ export const ChannelsSection: React.FC = () => {
             <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
-              aria-label="بحث عن قناة أو فيلم"
+              aria-label="بحث عن قناة أو فيلم أو مسلسل"
               placeholder={
                 viewKind === 'vod'
-                  ? 'ابحث في مكتبة VOD...'
-                  : 'ابحث باسم القناة أو المفتاح الموحد...'
+                  ? 'ابحث في مكتبة الأفلام (VOD)...'
+                  : viewKind === 'series'
+                    ? 'ابحث في مكتبة المسلسلات (Series)...'
+                    : 'ابحث باسم القناة أو المفتاح الموحد...'
               }
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
@@ -567,7 +669,9 @@ export const ChannelsSection: React.FC = () => {
               جميع التصنيفات (
               {viewKind === 'vod'
                 ? scopedVodItems.length
-                : serverIsolatedChannels.length}
+                : viewKind === 'series'
+                  ? scopedSeriesItems.length
+                  : serverIsolatedChannels.length}
               )
             </option>
             {categories.map((cat) => (
@@ -597,7 +701,95 @@ export const ChannelsSection: React.FC = () => {
         </div>
       )}
 
-      {viewKind === 'vod' ? (
+      {viewKind === 'series' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          {filteredSeriesItems.length === 0 ? (
+            <div className="p-10 text-center space-y-2">
+              <p className="text-sm font-medium text-slate-700">
+                لا توجد مسلسلات محفوظة لهذا السيرفر حتى الآن.
+              </p>
+              <p className="text-xs text-slate-500">
+                تتم مزامنة المسلسلات تلقائياً من حسابات Xtream أو عبر لصق استجابة
+                get_series في نافذة السيرفر.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+              <table className="w-full text-right border-collapse">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <tr>
+                    <th className="py-3 px-4">اسم المسلسل</th>
+                    <th className="py-3 px-4">التصنيف</th>
+                    <th className="py-3 px-4">السيرفر</th>
+                    <th className="py-3 px-4">التقييم</th>
+                    <th className="py-3 px-4">رابط الحلقات (نص)</th>
+                    <th className="py-3 px-4">حذف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {filteredSeriesItems.map((ser) => (
+                    <tr key={ser.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-semibold text-slate-900">
+                        {ser.name}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        {ser.category}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-700">
+                        {serverMap.get(ser.serverId)?.name || ser.serverName}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-xs text-slate-700 tabular-nums">
+                        {ser.rating || '—'}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <span
+                            dir="ltr"
+                            className="font-mono text-xs text-slate-500 truncate max-w-xs"
+                          >
+                            {ser.infoUrl || `series_id=${ser.seriesId}`}
+                          </span>
+                          {ser.infoUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyStreamUrl(ser.id, ser.infoUrl)
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 text-slate-800 rounded whitespace-nowrap cursor-pointer shrink-0"
+                            >
+                              {copiedId === ser.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                  <span>تم النسخ</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>نسخ الرابط</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSingleSeries(ser)}
+                          aria-label={`حذف مسلسل ${ser.name}`}
+                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : viewKind === 'vod' ? (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           {filteredVodItems.length === 0 ? (
             <div className="p-10 text-center space-y-2">
@@ -619,6 +811,7 @@ export const ChannelsSection: React.FC = () => {
                     <th className="py-3 px-4">السيرفر</th>
                     <th className="py-3 px-4">الصيغة</th>
                     <th className="py-3 px-4">رابط البث (نص)</th>
+                    <th className="py-3 px-4">حذف</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
@@ -662,6 +855,16 @@ export const ChannelsSection: React.FC = () => {
                             )}
                           </button>
                         </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSingleVod(vod)}
+                          aria-label={`حذف ${vod.name}`}
+                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -773,6 +976,24 @@ export const ChannelsSection: React.FC = () => {
                               >
                                 <SlidersHorizontal className="w-4 h-4" />
                               </button>
+                              {confirmDeleteChannelId === ch.id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteSingleChannel(ch)}
+                                  className="px-2 py-1 text-[11px] font-semibold bg-red-600 hover:bg-red-700 text-white rounded cursor-pointer whitespace-nowrap"
+                                >
+                                  تأكيد حذف القناة
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteChannelId(ch.id)}
+                                  aria-label={`حذف قناة ${ch.name}`}
+                                  className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -806,7 +1027,7 @@ export const ChannelsSection: React.FC = () => {
                       {activeServerRecord ? ` في ${activeServerRecord.name}` : ''}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={() => handleToggleChannelActive(selectedChannel)}
@@ -825,6 +1046,35 @@ export const ChannelsSection: React.FC = () => {
                     >
                       تعديل
                     </button>
+                    {confirmDeleteChannelId === selectedChannel.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDeleteSingleChannel(selectedChannel)
+                          }
+                          className="px-2.5 py-1.5 text-xs font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg cursor-pointer"
+                        >
+                          تأكيد حذف القناة
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteChannelId(null)}
+                          className="px-2 py-1.5 text-xs bg-white border border-slate-200 text-slate-600 rounded-lg cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteChannelId(selectedChannel.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف القناة</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -990,6 +1240,14 @@ export const ChannelsSection: React.FC = () => {
                                 <span>فك الحظر</span>
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSingleStream(st)}
+                              aria-label="حذف هذا الرابط"
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
                       </div>

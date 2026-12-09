@@ -18,14 +18,125 @@ const PREFIX_TAG_RE =
 const BRACKET_QUALITY_OR_REGION_RE =
   /[\[\(\{【]([^\]\)\}】]{1,24})[\]\)\}】]/g;
 
-export function detectQuality(rawTitle: string): StreamQuality {
-  if (!rawTitle) return 'UNKNOWN';
-  for (const entry of QUALITY_PATTERNS) {
-    if (entry.regex.test(rawTitle)) {
-      return entry.quality;
+const URL_QUALITY_PATTERNS: Array<{ quality: StreamQuality; regex: RegExp }> = [
+  { quality: '4K', regex: /(?:^|[\/._-])(4k|uhd|2160p?|8k)(?:[\/._-]|$)/i },
+  { quality: 'FHD', regex: /(?:^|[\/._-])(fhd|1080p?|fullhd)(?:[\/._-]|$)/i },
+  { quality: 'HD', regex: /(?:^|[\/._-])(hd|720p?)(?:[\/._-]|$)/i },
+  { quality: 'SD', regex: /(?:^|[\/._-])(sd|480p?|360p?)(?:[\/._-]|$)/i },
+];
+
+export function detectQuality(rawTitle: string, streamUrl?: string): StreamQuality {
+  if (rawTitle) {
+    for (const entry of QUALITY_PATTERNS) {
+      if (entry.regex.test(rawTitle)) {
+        return entry.quality;
+      }
+    }
+  }
+  if (streamUrl) {
+    for (const entry of URL_QUALITY_PATTERNS) {
+      if (entry.regex.test(streamUrl)) {
+        return entry.quality;
+      }
     }
   }
   return 'UNKNOWN';
+}
+
+export function normalizeLogoUrl(rawUrl: string | null | undefined): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === 'none' || lower === 'n/a' || lower === 'undefined') {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function extractSafeHost(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return '';
+  }
+}
+
+export function redactCredentialsInUrl(
+  rawUrl: string,
+  username?: string,
+  password?: string
+): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+
+    for (const paramKey of ['username', 'user', 'password', 'pass', 'pwd', 'token', 'auth']) {
+      if (parsed.searchParams.has(paramKey)) {
+        parsed.searchParams.set(paramKey, 'PROTECTED');
+      }
+    }
+
+    const segments = parsed.pathname.split('/');
+    const hasXtreamMediaPrefix =
+      segments.length >= 4 &&
+      ['live', 'movie', 'series', 'timeshift'].includes((segments[1] || '').toLowerCase());
+
+    if (hasXtreamMediaPrefix) {
+      segments[2] = 'PROTECTED_USER';
+      segments[3] = 'PROTECTED_PASS';
+    }
+
+    const cleanUser = (username || '').trim();
+    const cleanPass = (password || '').trim();
+    for (let i = 0; i < segments.length; i++) {
+      const seg = decodeSafe(segments[i]);
+      if (
+        (cleanUser.length >= 2 && (seg === cleanUser || segments[i] === cleanUser)) ||
+        (cleanPass.length >= 2 && (seg === cleanPass || segments[i] === cleanPass))
+      ) {
+        segments[i] = 'PROTECTED';
+      }
+    }
+
+    parsed.pathname = segments.join('/');
+    let result = parsed.toString();
+
+    if (cleanUser.length >= 2) {
+      result = result.split(encodeURIComponent(cleanUser)).join('PROTECTED');
+      result = result.split(cleanUser).join('PROTECTED');
+    }
+    if (cleanPass.length >= 2) {
+      result = result.split(encodeURIComponent(cleanPass)).join('PROTECTED');
+      result = result.split(cleanPass).join('PROTECTED');
+    }
+
+    return result;
+  } catch {
+    return trimmed;
+  }
+}
+
+function decodeSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 export function normalizeArabicCharacters(input: string): string {

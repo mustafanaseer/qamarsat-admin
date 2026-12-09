@@ -11,6 +11,37 @@ function isExpired(isoDate: string | null | undefined, nowMs: number): boolean {
   return ts <= nowMs;
 }
 
+/**
+ * Clamps device expiration so it NEVER exceeds its parent subscription's expiresAt.
+ */
+export function clampDeviceExpiration(
+  deviceExpiresAt: string | null | undefined,
+  subscriptionExpiresAt: string | null | undefined
+): { expiresAt: string; wasClamped: boolean } {
+  const cleanDev = (deviceExpiresAt || '').trim();
+  const cleanSub = (subscriptionExpiresAt || '').trim();
+
+  if (!cleanSub) {
+    return { expiresAt: cleanDev, wasClamped: false };
+  }
+
+  const subMs = Date.parse(cleanSub);
+  if (!Number.isFinite(subMs)) {
+    return { expiresAt: cleanDev, wasClamped: false };
+  }
+
+  if (!cleanDev) {
+    return { expiresAt: cleanSub, wasClamped: true };
+  }
+
+  const devMs = Date.parse(cleanDev);
+  if (!Number.isFinite(devMs) || devMs > subMs) {
+    return { expiresAt: cleanSub, wasClamped: true };
+  }
+
+  return { expiresAt: cleanDev, wasClamped: false };
+}
+
 export function evaluateDeviceAccess(params: {
   device: DeviceRecord | null;
   subscription: SubscriptionRecord | null;
@@ -34,6 +65,8 @@ export function evaluateDeviceAccess(params: {
       deviceId: '',
       deviceStatus: 'missing',
       expiresAt: null,
+      clampedBySubscription: false,
+      subscriptionExpiresAt: null,
       blockReason: 'الجهاز غير مسجل',
       paywallRequired: true,
       subscriptionId: null,
@@ -43,6 +76,10 @@ export function evaluateDeviceAccess(params: {
   }
 
   const customReason = device.blockReason?.trim();
+  const clamped = subscription
+    ? clampDeviceExpiration(device.expiresAt, subscription.expiresAt)
+    : { expiresAt: device.expiresAt, wasClamped: false };
+  const effectiveExpiresAt = clamped.expiresAt || device.expiresAt;
 
   if (device.status !== 'active') {
     const defaultMsg =
@@ -65,25 +102,10 @@ export function evaluateDeviceAccess(params: {
       userMessage: customReason || defaultMsg,
       deviceId: device.deviceId,
       deviceStatus: device.status,
-      expiresAt: device.expiresAt,
+      expiresAt: effectiveExpiresAt,
+      clampedBySubscription: clamped.wasClamped,
+      subscriptionExpiresAt: subscription?.expiresAt ?? null,
       blockReason: customReason || defaultMsg,
-      paywallRequired: true,
-      subscriptionId: device.subscriptionId,
-      subscriptionStatus: subscription?.status ?? null,
-      maxDevices: subscription?.maxDevices ?? null,
-    };
-  }
-
-  if (isExpired(device.expiresAt, nowMs)) {
-    const msg = customReason || 'انتهت صلاحية تفعيل الجهاز. يرجى تجديد الاشتراك.';
-    return {
-      allowed: false,
-      reasonCode: 'DEVICE_EXPIRED',
-      userMessage: msg,
-      deviceId: device.deviceId,
-      deviceStatus: 'expired',
-      expiresAt: device.expiresAt,
-      blockReason: msg,
       paywallRequired: true,
       subscriptionId: device.subscriptionId,
       subscriptionStatus: subscription?.status ?? null,
@@ -100,7 +122,9 @@ export function evaluateDeviceAccess(params: {
         userMessage: msg,
         deviceId: device.deviceId,
         deviceStatus: device.status,
-        expiresAt: device.expiresAt,
+        expiresAt: effectiveExpiresAt,
+        clampedBySubscription: false,
+        subscriptionExpiresAt: null,
         blockReason: msg,
         paywallRequired: true,
         subscriptionId: device.subscriptionId,
@@ -124,7 +148,9 @@ export function evaluateDeviceAccess(params: {
         userMessage: msg,
         deviceId: device.deviceId,
         deviceStatus: device.status,
-        expiresAt: subscription.expiresAt,
+        expiresAt: effectiveExpiresAt,
+        clampedBySubscription: clamped.wasClamped,
+        subscriptionExpiresAt: subscription.expiresAt,
         blockReason: msg,
         paywallRequired: true,
         subscriptionId: subscription.id,
@@ -142,10 +168,31 @@ export function evaluateDeviceAccess(params: {
         deviceId: device.deviceId,
         deviceStatus: device.status,
         expiresAt: subscription.expiresAt,
+        clampedBySubscription: clamped.wasClamped,
+        subscriptionExpiresAt: subscription.expiresAt,
         blockReason: msg,
         paywallRequired: true,
         subscriptionId: subscription.id,
         subscriptionStatus: 'expired',
+        maxDevices: subscription.maxDevices,
+      };
+    }
+
+    if (isExpired(effectiveExpiresAt, nowMs)) {
+      const msg = customReason || 'انتهت صلاحية تفعيل الجهاز. يرجى تجديد الاشتراك.';
+      return {
+        allowed: false,
+        reasonCode: 'DEVICE_EXPIRED',
+        userMessage: msg,
+        deviceId: device.deviceId,
+        deviceStatus: 'expired',
+        expiresAt: effectiveExpiresAt,
+        clampedBySubscription: clamped.wasClamped,
+        subscriptionExpiresAt: subscription.expiresAt,
+        blockReason: msg,
+        paywallRequired: true,
+        subscriptionId: device.subscriptionId,
+        subscriptionStatus: subscription.status,
         maxDevices: subscription.maxDevices,
       };
     }
@@ -164,7 +211,9 @@ export function evaluateDeviceAccess(params: {
         userMessage: msg,
         deviceId: device.deviceId,
         deviceStatus: device.status,
-        expiresAt: subscription.expiresAt,
+        expiresAt: effectiveExpiresAt,
+        clampedBySubscription: clamped.wasClamped,
+        subscriptionExpiresAt: subscription.expiresAt,
         blockReason: msg,
         paywallRequired: true,
         subscriptionId: subscription.id,
@@ -172,6 +221,23 @@ export function evaluateDeviceAccess(params: {
         maxDevices: subscription.maxDevices,
       };
     }
+  } else if (isExpired(effectiveExpiresAt, nowMs)) {
+    const msg = customReason || 'انتهت صلاحية تفعيل الجهاز. يرجى تجديد الاشتراك.';
+    return {
+      allowed: false,
+      reasonCode: 'DEVICE_EXPIRED',
+      userMessage: msg,
+      deviceId: device.deviceId,
+      deviceStatus: 'expired',
+      expiresAt: effectiveExpiresAt,
+      clampedBySubscription: false,
+      subscriptionExpiresAt: null,
+      blockReason: msg,
+      paywallRequired: true,
+      subscriptionId: device.subscriptionId,
+      subscriptionStatus: null,
+      maxDevices: null,
+    };
   }
 
   return {
@@ -180,7 +246,9 @@ export function evaluateDeviceAccess(params: {
     userMessage: 'الجهاز مفعّل ومصرح له بالوصول إلى القنوات.',
     deviceId: device.deviceId,
     deviceStatus: device.status,
-    expiresAt: device.expiresAt,
+    expiresAt: effectiveExpiresAt,
+    clampedBySubscription: clamped.wasClamped,
+    subscriptionExpiresAt: subscription?.expiresAt ?? null,
     blockReason: '',
     paywallRequired: false,
     subscriptionId: device.subscriptionId,

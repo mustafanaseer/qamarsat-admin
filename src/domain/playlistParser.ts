@@ -2,9 +2,11 @@ import {
   detectQuality,
   extractCleanChannelTitle,
   normalizeChannelName,
+  normalizeLogoUrl,
 } from './channelNormalizer';
 import type {
   ParsedPlaylistItem,
+  ParsedSeriesItem,
   ParsedVodItem,
   StreamQuality,
   UpstreamInspectionResult,
@@ -197,9 +199,9 @@ export function parseM3UPlaylist(content: string): ParsedPlaylistItem[] {
           normalizedKey,
           cleanName: extractCleanChannelTitle(pendingMeta.rawTitle),
           category: pendingMeta.category || 'عام',
-          logoUrl: pendingMeta.logoUrl || '',
+          logoUrl: normalizeLogoUrl(pendingMeta.logoUrl),
           streamUrl: line,
-          quality: detectQuality(pendingMeta.rawTitle),
+          quality: detectQuality(pendingMeta.rawTitle, line),
         });
       }
       pendingMeta = null;
@@ -215,6 +217,7 @@ export function parseM3UPlaylist(content: string): ParsedPlaylistItem[] {
 
 interface RawXtreamItem {
   stream_id?: number | string;
+  series_id?: number | string;
   id?: number | string;
   name?: string;
   title?: string;
@@ -231,6 +234,8 @@ interface RawXtreamItem {
   quality?: StreamQuality;
   stream_type?: string;
   container_extension?: string;
+  rating?: string | number;
+  rating_5based?: string | number;
 }
 
 export function parseXtreamJson(
@@ -294,9 +299,12 @@ export function parseXtreamJson(
       category: String(
         item.category_name || item.category || item.group || mappedCategory || 'عام'
       ).trim(),
-      logoUrl: String(item.stream_icon || item.logo || item.logoUrl || '').trim(),
+      logoUrl: normalizeLogoUrl(String(item.stream_icon || item.logo || item.logoUrl || '')),
       streamUrl,
-      quality: item.quality || detectQuality(rawTitle),
+      quality:
+        item.quality && item.quality !== 'UNKNOWN'
+          ? item.quality
+          : detectQuality(rawTitle, streamUrl),
     });
   }
 
@@ -359,11 +367,73 @@ export function parseXtreamVodJson(
       category: String(
         item.category_name || item.category || item.group || mappedCategory || 'أفلام ومكتبة'
       ).trim(),
-      logoUrl: String(
-        item.stream_icon || item.cover || item.logo || item.logoUrl || ''
-      ).trim(),
+      logoUrl: normalizeLogoUrl(
+        String(item.stream_icon || item.cover || item.logo || item.logoUrl || '')
+      ),
       streamUrl,
       containerExtension,
+    });
+  }
+
+  return results;
+}
+
+export function parseXtreamSeriesJson(
+  payload: unknown,
+  baseUrl: string,
+  username: string,
+  password: string,
+  categoryMap?: Record<string, string>
+): ParsedSeriesItem[] {
+  const items: RawXtreamItem[] = Array.isArray(payload)
+    ? payload
+    : payload &&
+        typeof payload === 'object' &&
+        Array.isArray((payload as { series?: unknown[] }).series)
+      ? (payload as { series: RawXtreamItem[] }).series
+      : [];
+
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const results: ParsedSeriesItem[] = [];
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name || item.title || '').trim();
+    if (!name || isBogusChannelTitle(name)) continue;
+
+    const rawSeriesId = item.series_id ?? item.id;
+    if (
+      rawSeriesId === undefined ||
+      rawSeriesId === null ||
+      String(rawSeriesId).trim() === ''
+    ) {
+      continue;
+    }
+
+    const seriesId = String(rawSeriesId).trim();
+    const infoUrl =
+      cleanBase && username && password
+        ? `${cleanBase}/player_api.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}&action=get_series_info&series_id=${encodeURIComponent(seriesId)}`
+        : '';
+
+    const mappedCategory =
+      item.category_id !== undefined && categoryMap
+        ? categoryMap[String(item.category_id)]
+        : undefined;
+
+    const ratingRaw = item.rating ?? item.rating_5based;
+
+    results.push({
+      seriesId,
+      name,
+      category: String(
+        item.category_name || item.category || item.group || mappedCategory || 'مسلسلات'
+      ).trim(),
+      coverUrl: String(
+        item.cover || item.stream_icon || item.logo || item.logoUrl || ''
+      ).trim(),
+      infoUrl,
+      rating: ratingRaw !== undefined && ratingRaw !== null ? String(ratingRaw).trim() : undefined,
     });
   }
 
@@ -441,7 +511,7 @@ export function parseChannelsAuto(
 
         const category = parts[2] || defaultCat;
         const explicitQuality = parts[3]?.toUpperCase() as StreamQuality | undefined;
-        const logoUrl = parts[4] && isValidStreamUrl(parts[4]) ? parts[4] : '';
+        const logoUrl = normalizeLogoUrl(parts[4] || '');
         const normalizedKey = normalizeChannelName(rawTitle);
         if (normalizedKey) {
           const validQualities: StreamQuality[] = ['4K', 'FHD', 'HD', 'SD', 'UNKNOWN'];
@@ -453,9 +523,11 @@ export function parseChannelsAuto(
             logoUrl,
             streamUrl,
             quality:
-              explicitQuality && validQualities.includes(explicitQuality)
+              explicitQuality &&
+              explicitQuality !== 'UNKNOWN' &&
+              validQualities.includes(explicitQuality)
                 ? explicitQuality
-                : detectQuality(rawTitle),
+                : detectQuality(rawTitle, streamUrl),
           });
         }
         continue;
@@ -480,7 +552,7 @@ export function parseChannelsAuto(
         category: defaultCat,
         logoUrl: '',
         streamUrl: line,
-        quality: detectQuality(rawTitle),
+        quality: detectQuality(rawTitle, line),
       });
     }
   }

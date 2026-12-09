@@ -10,7 +10,10 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { evaluateDeviceAccess } from '../domain/deviceAccessEvaluator';
+import {
+  clampDeviceExpiration,
+  evaluateDeviceAccess,
+} from '../domain/deviceAccessEvaluator';
 import type {
   DeviceRecord,
   DeviceStatus,
@@ -172,15 +175,22 @@ export const DevicesSubscriptionsSection: React.FC<{
   const handleExtend30Days = async (dev: DeviceRecord) => {
     setError(null);
     try {
+      const sub = dev.subscriptionId ? subMap.get(dev.subscriptionId) : null;
       const baseMs = Math.max(Date.now(), Date.parse(dev.expiresAt) || Date.now());
-      const nextIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const rawNextIso = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const clamped = clampDeviceExpiration(rawNextIso, sub?.expiresAt);
+
       await quickUpdateDeviceAccess({
         deviceId: dev.deviceId,
         status: 'active',
-        expiresAt: nextIso,
+        expiresAt: clamped.expiresAt,
         blockReason: '',
       });
-      setFeedback(`تم تمديد صلاحية ${dev.deviceName} لمدة 30 يوماً.`);
+      setFeedback(
+        clamped.wasClamped && sub
+          ? `تم تمديد ${dev.deviceName} وتقييد الصلاحية تلقائياً بسقف الاشتراك (${sub.expiresAt.slice(0, 10)}).`
+          : `تم تمديد صلاحية ${dev.deviceName} لمدة 30 يوماً.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تمديد الصلاحية.');
     }
@@ -191,11 +201,14 @@ export const DevicesSubscriptionsSection: React.FC<{
     if (!editingDevice) return;
     setError(null);
     try {
+      const sub = editingDevice.subscriptionId
+        ? subMap.get(editingDevice.subscriptionId) || null
+        : null;
+
       if (
         editingDevice.status === 'active' &&
         editingDevice.subscriptionId
       ) {
-        const sub = subMap.get(editingDevice.subscriptionId);
         const existingDev = devices.find(
           (d) => d.deviceId === editingDevice.deviceId
         );
@@ -210,6 +223,11 @@ export const DevicesSubscriptionsSection: React.FC<{
         }
       }
 
+      const rawExpiresIso =
+        editingDevice.expiresAt ||
+        new Date(Date.now() + 30 * 86400000).toISOString();
+      const clamped = clampDeviceExpiration(rawExpiresIso, sub?.expiresAt);
+
       await saveDevice({
         deviceId:
           editingDevice.deviceId || `dev_${Date.now().toString(36)}`,
@@ -218,14 +236,18 @@ export const DevicesSubscriptionsSection: React.FC<{
         model: editingDevice.model || 'Box',
         subscriptionId: editingDevice.subscriptionId || null,
         status: (editingDevice.status as DeviceStatus) || 'active',
-        expiresAt:
-          editingDevice.expiresAt ||
-          new Date(Date.now() + 30 * 86400000).toISOString(),
+        expiresAt: clamped.expiresAt,
         blockReason: editingDevice.blockReason || '',
         isNew: isNewDevice,
       });
       setEditingDevice(null);
-      setFeedback(isNewDevice ? 'تم تسجيل الجهاز بنجاح.' : 'تم تحديث بيانات الجهاز.');
+      setFeedback(
+        clamped.wasClamped && sub
+          ? `تم حفظ الجهاز وتقييد تاريخ انتهائه تلقائياً بسقف الاشتراك (${sub.expiresAt.slice(0, 10)}).`
+          : isNewDevice
+            ? 'تم تسجيل الجهاز بنجاح.'
+            : 'تم تحديث بيانات الجهاز.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر حفظ الجهاز.');
     }
@@ -450,13 +472,28 @@ export const DevicesSubscriptionsSection: React.FC<{
                           {linkedSub ? linkedSub.label : 'بدون باقة'}
                         </td>
                         <td className="py-3.5 px-4 text-xs space-y-0.5">
-                          <div>{renderDeviceStatusLabel(dev)}</div>
-                          <div
-                            dir="ltr"
-                            className="font-mono tabular-nums text-slate-500"
-                          >
-                            ينتهي: {dev.expiresAt.slice(0, 10)}
-                          </div>
+                          {(() => {
+                            const clamped = clampDeviceExpiration(
+                              dev.expiresAt,
+                              linkedSub?.expiresAt
+                            );
+                            return (
+                              <>
+                                <div>{renderDeviceStatusLabel(dev)}</div>
+                                <div
+                                  dir="ltr"
+                                  className="font-mono tabular-nums text-slate-500"
+                                >
+                                  ينتهي: {clamped.expiresAt.slice(0, 10)}
+                                  {clamped.wasClamped && (
+                                    <span className="text-amber-700 ms-1">
+                                      (مقيد بالاشتراك)
+                                    </span>
+                                  )}
+                                </div>
+                              </>
+                            );
+                          })()}
                           {dev.blockReason && (
                             <div className="text-red-600 truncate max-w-xs">
                               {dev.blockReason}

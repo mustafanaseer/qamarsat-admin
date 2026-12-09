@@ -1,115 +1,49 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import { slugifyChannelKey } from '../domain/channelNormalizer';
-import { MAX_LEN, QUALITY_RANK } from '../domain/constants';
-import {
   inspectUpstreamResponseText,
   parseChannelsAuto,
   parseM3UPlaylist,
   parseXtreamCategories,
   parseXtreamJson,
+  parseXtreamSeriesJson,
   parseXtreamVodJson,
 } from '../domain/playlistParser';
 import {
-  normalizeUpstreamUrl,
-  type ParsedServerInput,
-} from '../domain/serverImportParser';
+  buildServerApiEndpoints,
+  type ServerApiEndpoints,
+} from '../domain/qamarManifestBuilder';
+import {
+  serializeVerifiedJson,
+  validateQamarSatManifest,
+} from '../domain/qamarManifestValidator';
+import type { ParsedServerInput } from '../domain/serverImportParser';
 import type {
   ParsedPlaylistItem,
+  ParsedSeriesItem,
   ParsedVodItem,
+  QamarSatManifest,
+  QamarSatProtectedCredentialsBundle,
   ServerRecord,
-  ServerSyncStatus,
   ServerType,
 } from '../domain/types';
 import {
-  OperationType,
-  auth,
-  db,
-  handleFirestoreError,
-  toIsoString,
-} from './firebase';
+  deleteCatalogServerFull,
+  listCatalogServers,
+  markCatalogPublished,
+  markCatalogServerSyncError,
+  resetCatalogServerHealth,
+  saveCatalogServer,
+  saveManyCatalogServers,
+  syncParsedLiveItemsToCatalog,
+  syncSeriesItemsToCatalog as syncSeriesItemsToCatalogStore,
+  syncVodItemsToCatalog,
+} from './catalogStore';
+import { auth } from './firebase';
 
-const SERVERS_COL = 'servers';
-const CHANNELS_COL = 'channels';
-const STREAMS_COL = 'channel_streams';
-const VOD_COL = 'vod_items';
-export const FIRESTORE_BATCH_LIMIT = 400;
-
-export interface ServerApiEndpoints {
-  cleanBase: string;
-  liveCategoriesUrl: string;
-  liveStreamsUrl: string;
-  vodCategoriesUrl: string;
-  vodStreamsUrl: string;
-  m3uUrl: string;
-}
-
-export function buildServerApiEndpoints(
-  server: Pick<ServerRecord, 'baseUrl' | 'm3uUrl' | 'username' | 'password'>
-): ServerApiEndpoints {
-  const cleanBase = normalizeUpstreamUrl(server.baseUrl).replace(/\/+$/, '');
-  const u = encodeURIComponent(server.username || '');
-  const p = encodeURIComponent(server.password || '');
-  return {
-    cleanBase,
-    liveCategoriesUrl: `${cleanBase}/player_api.php?username=${u}&password=${p}&action=get_live_categories`,
-    liveStreamsUrl: `${cleanBase}/player_api.php?username=${u}&password=${p}&action=get_live_streams`,
-    vodCategoriesUrl: `${cleanBase}/player_api.php?username=${u}&password=${p}&action=get_vod_categories`,
-    vodStreamsUrl: `${cleanBase}/player_api.php?username=${u}&password=${p}&action=get_vod_streams`,
-    m3uUrl: server.m3uUrl
-      ? normalizeUpstreamUrl(server.m3uUrl)
-      : `${cleanBase}/get.php?username=${u}&password=${p}&type=m3u_plus&output=ts`,
-  };
-}
-
-function mapServerDoc(id: string, data: Record<string, unknown>): ServerRecord {
-  return {
-    id,
-    name: String(data.name || id),
-    baseUrl: String(data.baseUrl || ''),
-    m3uUrl: data.m3uUrl ? String(data.m3uUrl) : undefined,
-    username: String(data.username || ''),
-    password: String(data.password || ''),
-    type: (data.type as ServerType) || 'xtream',
-    priority: Number(data.priority ?? 1),
-    isActive: Boolean(data.isActive ?? true),
-    lastSyncAt: data.lastSyncAt ? String(data.lastSyncAt) : null,
-    lastStatus: (data.lastStatus as ServerSyncStatus) || 'idle',
-    lastError: data.lastError ? String(data.lastError) : null,
-    failCount: Number(data.failCount ?? 0),
-    tempDisabledUntil: data.tempDisabledUntil
-      ? String(data.tempDisabledUntil)
-      : null,
-    channelCount: Number(data.channelCount ?? 0),
-    updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
-  };
-}
+export { buildServerApiEndpoints };
+export type { ServerApiEndpoints };
 
 export async function listServers(): Promise<ServerRecord[]> {
-  try {
-    const q = query(
-      collection(db, SERVERS_COL),
-      orderBy('priority', 'asc'),
-      limit(100)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) =>
-      mapServerDoc(d.id, d.data() as Record<string, unknown>)
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, SERVERS_COL);
-  }
+  return listCatalogServers();
 }
 
 export async function saveServer(params: {
@@ -124,122 +58,57 @@ export async function saveServer(params: {
   isActive: boolean;
   isNew: boolean;
 }): Promise<void> {
-  const id = params.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_LEN.id);
-  if (!id) throw new Error('معرف السيرفر غير صالح.');
-
-  const cleanBase = normalizeUpstreamUrl(params.baseUrl).replace(/\/+$/, '');
-  let fallbackName = 'سيرفر IPTV';
-  try {
-    const host = new URL(cleanBase).hostname;
-    fallbackName = params.username.trim()
-      ? `${host} (${params.username.trim()})`
-      : host;
-  } catch {
-    fallbackName = params.username.trim() || 'سيرفر IPTV';
-  }
-  const finalName = (params.name.trim() || fallbackName).slice(0, MAX_LEN.name);
-
-  const path = `${SERVERS_COL}/${id}`;
-  try {
-    const payload = {
-      name: finalName,
-      baseUrl: cleanBase.slice(0, MAX_LEN.url),
-      m3uUrl: params.m3uUrl?.trim()
-        ? normalizeUpstreamUrl(params.m3uUrl).slice(0, MAX_LEN.url)
-        : null,
-      username: params.username.trim().slice(0, MAX_LEN.username),
-      password: params.password.trim().slice(0, MAX_LEN.password),
-      type: params.type,
-      priority: Math.max(1, Math.min(1000, Math.round(params.priority))),
-      isActive: Boolean(params.isActive),
-      updatedAt: serverTimestamp(),
-    };
-
-    if (params.isNew) {
-      await setDoc(doc(db, SERVERS_COL, id), {
-        id,
-        ...payload,
-        lastSyncAt: null,
-        lastStatus: 'idle',
-        lastError: null,
-        failCount: 0,
-        tempDisabledUntil: null,
-        channelCount: 0,
-      });
-    } else {
-      await updateDoc(doc(db, SERVERS_COL, id), payload);
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
+  await saveCatalogServer(params);
 }
 
 export async function saveManyServers(
   items: ParsedServerInput[]
 ): Promise<number> {
-  if (items.length === 0) return 0;
-  try {
-    for (let i = 0; i < items.length; i += FIRESTORE_BATCH_LIMIT) {
-      const chunk = items.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      const batch = writeBatch(db);
-      for (const item of chunk) {
-        const id = item.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_LEN.id);
-        if (!id) continue;
-        batch.set(
-          doc(db, SERVERS_COL, id),
-          {
-            id,
-            name: item.name.trim().slice(0, MAX_LEN.name),
-            baseUrl: normalizeUpstreamUrl(item.baseUrl).slice(0, MAX_LEN.url),
-            m3uUrl: item.m3uUrl
-              ? normalizeUpstreamUrl(item.m3uUrl).slice(0, MAX_LEN.url)
-              : null,
-            username: (item.username.trim() || 'user').slice(0, MAX_LEN.username),
-            password: (item.password.trim() || 'pass').slice(0, MAX_LEN.password),
-            type: item.type,
-            priority: Math.max(1, Math.min(1000, Math.round(item.priority))),
-            isActive: true,
-            lastSyncAt: null,
-            lastStatus: 'idle',
-            lastError: null,
-            failCount: 0,
-            tempDisabledUntil: null,
-            channelCount: 0,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
-    return items.length;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, SERVERS_COL);
-  }
+  return saveManyCatalogServers(items);
 }
 
-export async function deleteServer(serverId: string): Promise<void> {
-  const path = `${SERVERS_COL}/${serverId}`;
-  try {
-    await deleteDoc(doc(db, SERVERS_COL, serverId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
-  }
+export async function deleteServer(serverId: string): Promise<{
+  deletedStreams: number;
+  deletedVod: number;
+  deletedSeries: number;
+  deletedChannels: number;
+}> {
+  return deleteCatalogServerFull(serverId);
 }
 
 export async function resetServerHealth(serverId: string): Promise<void> {
-  const path = `${SERVERS_COL}/${serverId}`;
-  try {
-    await updateDoc(doc(db, SERVERS_COL, serverId), {
-      failCount: 0,
-      tempDisabledUntil: null,
-      lastStatus: 'online',
-      lastError: null,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+  await resetCatalogServerHealth(serverId);
+}
+
+export async function markServerSyncError(
+  serverId: string,
+  errorMsg: string
+): Promise<void> {
+  await markCatalogServerSyncError(serverId, errorMsg);
+}
+
+export async function syncParsedItemsToFirestore(params: {
+  server: ServerRecord;
+  items: ParsedPlaylistItem[];
+  maxImport?: number;
+}): Promise<{ channelsCount: number; streamsCount: number }> {
+  return syncParsedLiveItemsToCatalog(params);
+}
+
+export async function syncVodItemsToFirestore(params: {
+  server: ServerRecord;
+  items: ParsedVodItem[];
+  maxImport?: number;
+}): Promise<number> {
+  return syncVodItemsToCatalog(params);
+}
+
+export async function syncSeriesItemsToCatalog(params: {
+  server: ServerRecord;
+  items: ParsedSeriesItem[];
+  maxImport?: number;
+}): Promise<number> {
+  return syncSeriesItemsToCatalogStore(params);
 }
 
 export async function fetchServerPlaylistViaProxy(
@@ -248,8 +117,10 @@ export async function fetchServerPlaylistViaProxy(
 ): Promise<{
   items: ParsedPlaylistItem[];
   vodItems: ParsedVodItem[];
+  seriesItems: ParsedSeriesItem[];
   totalFound: number;
   vodFound: number;
+  seriesFound: number;
   truncated: boolean;
 }> {
   const user = auth.currentUser;
@@ -277,7 +148,7 @@ export async function fetchServerPlaylistViaProxy(
   if (!check.ok || check.kind !== 'json') {
     throw new Error(
       check.message ||
-        'استجاب الخادم بتنسيق غير متوقع (قد يكون HTML). استخدم نافذة "ملف / لصق" لفتح رابط API في نافذة جديدة ولصق الاستجابة.'
+        'استجاب الخادم بتنسيق غير متوقع (قد يكون HTML). استخدم نافذة "API / لصق" لفتح رابط API في نافذة جديدة ولصق الاستجابة.'
     );
   }
 
@@ -286,8 +157,10 @@ export async function fetchServerPlaylistViaProxy(
     error?: string;
     items?: ParsedPlaylistItem[];
     vodItems?: ParsedVodItem[];
+    seriesItems?: ParsedSeriesItem[];
     count?: number;
     vodCount?: number;
+    seriesCount?: number;
     truncated?: boolean;
   };
 
@@ -298,20 +171,26 @@ export async function fetchServerPlaylistViaProxy(
   return {
     items: data.items || [],
     vodItems: data.vodItems || [],
+    seriesItems: data.seriesItems || [],
     totalFound: data.count || 0,
     vodFound: data.vodCount || 0,
+    seriesFound: data.seriesCount || 0,
     truncated: Boolean(data.truncated),
   };
 }
 
 /**
  * Direct fetch from user's browser with pre-JSON HTML/empty inspection,
- * Mixed Content (HTTPS -> HTTP) & CORS diagnostic, and VOD support.
+ * Mixed Content (HTTPS -> HTTP) & CORS diagnostic, plus Live + VOD + Series.
  */
 export async function fetchServerPlaylistFromBrowser(
   server: ServerRecord,
   signal?: AbortSignal
-): Promise<{ items: ParsedPlaylistItem[]; vodItems: ParsedVodItem[] }> {
+): Promise<{
+  items: ParsedPlaylistItem[];
+  vodItems: ParsedVodItem[];
+  seriesItems: ParsedSeriesItem[];
+}> {
   const endpoints = buildServerApiEndpoints(server);
   const isHttpsPage =
     typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -324,24 +203,32 @@ export async function fetchServerPlaylistFromBrowser(
   }
 
   let liveCategoryMap: Record<string, string> = {};
-  let vodCategoryMap: Record<string, string> = {};
   let vodItems: ParsedVodItem[] = [];
+  let seriesItems: ParsedSeriesItem[] = [];
 
   if (server.type === 'xtream') {
-    const [catsRes, vodCatsRes, vodRes] = await Promise.all([
-      fetch(endpoints.liveCategoriesUrl, { signal })
-        .then((r) => (r.ok ? r.text() : '[]'))
-        .catch(() => '[]'),
-      fetch(endpoints.vodCategoriesUrl, { signal })
-        .then((r) => (r.ok ? r.text() : '[]'))
-        .catch(() => '[]'),
-      fetch(endpoints.vodStreamsUrl, { signal })
-        .then((r) => (r.ok ? r.text() : '[]'))
-        .catch(() => '[]'),
-    ]);
+    const [catsRes, vodCatsRes, vodRes, seriesCatsRes, seriesRes] =
+      await Promise.all([
+        fetch(endpoints.liveCategoriesUrl, { signal })
+          .then((r) => (r.ok ? r.text() : '[]'))
+          .catch(() => '[]'),
+        fetch(endpoints.vodCategoriesUrl, { signal })
+          .then((r) => (r.ok ? r.text() : '[]'))
+          .catch(() => '[]'),
+        fetch(endpoints.vodStreamsUrl, { signal })
+          .then((r) => (r.ok ? r.text() : '[]'))
+          .catch(() => '[]'),
+        fetch(endpoints.seriesCategoriesUrl, { signal })
+          .then((r) => (r.ok ? r.text() : '[]'))
+          .catch(() => '[]'),
+        fetch(endpoints.seriesUrl, { signal })
+          .then((r) => (r.ok ? r.text() : '[]'))
+          .catch(() => '[]'),
+      ]);
 
     liveCategoryMap = parseXtreamCategories(catsRes);
-    vodCategoryMap = parseXtreamCategories(vodCatsRes);
+    const vodCategoryMap = parseXtreamCategories(vodCatsRes);
+    const seriesCategoryMap = parseXtreamCategories(seriesCatsRes);
 
     const vodCheck = inspectUpstreamResponseText(vodRes);
     if (vodCheck.ok && vodCheck.kind === 'json') {
@@ -355,6 +242,21 @@ export async function fetchServerPlaylistFromBrowser(
         );
       } catch {
         vodItems = [];
+      }
+    }
+
+    const seriesCheck = inspectUpstreamResponseText(seriesRes);
+    if (seriesCheck.ok && seriesCheck.kind === 'json') {
+      try {
+        seriesItems = parseXtreamSeriesJson(
+          JSON.parse(seriesRes.replace(/^\uFEFF/, '').trim()),
+          endpoints.cleanBase,
+          server.username,
+          server.password,
+          seriesCategoryMap
+        );
+      } catch {
+        seriesItems = [];
       }
     }
   }
@@ -408,12 +310,16 @@ export async function fetchServerPlaylistFromBrowser(
           server.password,
           liveCategoryMap
         );
-        if (parsed.length > 0 || vodItems.length > 0) {
-          return { items: parsed, vodItems };
+        if (
+          parsed.length > 0 ||
+          vodItems.length > 0 ||
+          seriesItems.length > 0
+        ) {
+          return { items: parsed, vodItems, seriesItems };
         }
       } else if (check.kind === 'm3u') {
         const parsed = parseM3UPlaylist(text);
-        if (parsed.length > 0) return { items: parsed, vodItems };
+        if (parsed.length > 0) return { items: parsed, vodItems, seriesItems };
       } else {
         const parsed = parseChannelsAuto(text, {
           baseUrl: endpoints.cleanBase,
@@ -421,7 +327,7 @@ export async function fetchServerPlaylistFromBrowser(
           password: server.password,
           categoryMap: liveCategoryMap,
         });
-        if (parsed.length > 0) return { items: parsed, vodItems };
+        if (parsed.length > 0) return { items: parsed, vodItems, seriesItems };
       }
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -433,226 +339,104 @@ export async function fetchServerPlaylistFromBrowser(
   throw new Error(lastError);
 }
 
-function makeDeterministicHash(seed: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < seed.length; i++) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function makeStreamId(
-  channelId: string,
-  serverId: string,
-  streamUrl: string
-): string {
-  const hex = makeDeterministicHash(`${channelId}|${serverId}|${streamUrl}`);
-  return `st_${serverId.slice(0, 20)}_${hex}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-}
-
-function makeVodId(serverId: string, streamUrl: string): string {
-  const hex = makeDeterministicHash(`vod|${serverId}|${streamUrl}`);
-  return `vod_${serverId.slice(0, 20)}_${hex}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-}
-
-export async function syncParsedItemsToFirestore(params: {
-  server: ServerRecord;
-  items: ParsedPlaylistItem[];
-  maxImport?: number;
-}): Promise<{ channelsCount: number; streamsCount: number }> {
-  const { server, items, maxImport = 10000 } = params;
-  const bounded = items.slice(0, maxImport);
-  const nowIso = new Date().toISOString();
-  const cleanServerName = server.name.trim().slice(0, MAX_LEN.name) || server.id;
-
-  // Deduplicate channels & streams within batch
-  const channelMap = new Map<
-    string,
-    {
-      id: string;
-      name: string;
-      normalizedKey: string;
-      category: string;
-      logoUrl: string;
-    }
-  >();
-
-  const streamMap = new Map<
-    string,
-    {
-      id: string;
-      channelId: string;
-      item: ParsedPlaylistItem;
-    }
-  >();
-
-  for (const item of bounded) {
-    const channelId = slugifyChannelKey(item.normalizedKey).slice(0, MAX_LEN.id);
-    if (!channelMap.has(channelId)) {
-      channelMap.set(channelId, {
-        id: channelId,
-        name: item.cleanName.slice(0, MAX_LEN.name),
-        normalizedKey: item.normalizedKey.slice(0, MAX_LEN.name),
-        category: (item.category || 'عام').slice(0, MAX_LEN.category),
-        logoUrl: (item.logoUrl || '').slice(0, MAX_LEN.url),
-      });
-    }
-    const streamId = makeStreamId(channelId, server.id, item.streamUrl).slice(
-      0,
-      MAX_LEN.id
+export async function publishQamarSatManifest(params: {
+  manifest: QamarSatManifest;
+  protectedCredentials: QamarSatProtectedCredentialsBundle;
+  sourceServers: ServerRecord[];
+}): Promise<{
+  version: number;
+  updatedAt: string;
+  endpointPath: string;
+  fullUrl: string;
+  byteLength: number;
+  credentialsEncrypted: boolean;
+}> {
+  const validation = validateQamarSatManifest(
+    params.manifest,
+    params.sourceServers
+  );
+  if (!validation.valid) {
+    throw new Error(
+      validation.errors[0] || 'فشل التحقق من الملف قبل النشر.'
     );
-    if (!streamMap.has(streamId)) {
-      streamMap.set(streamId, { id: streamId, channelId, item });
-    }
   }
-  const streamEntries = Array.from(streamMap.values());
 
-  try {
-    // 1. Write channels in <= 400 batch chunks (Firestore rules check exists(channel) on stream create)
-    const channelList = Array.from(channelMap.values());
-    for (let i = 0; i < channelList.length; i += FIRESTORE_BATCH_LIMIT) {
-      const chunk = channelList.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      const batch = writeBatch(db);
-      for (const ch of chunk) {
-        batch.set(
-          doc(db, CHANNELS_COL, ch.id),
-          {
-            id: ch.id,
-            name: ch.name,
-            normalizedKey: ch.normalizedKey,
-            category: ch.category,
-            logoUrl: ch.logoUrl,
-            isActive: true,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
+  // Ensure both payloads pass JSON.parse round-trip cleanly before transmission
+  serializeVerifiedJson(params.manifest, false);
+  serializeVerifiedJson(params.protectedCredentials, false);
 
-    // 2. Write channel_streams in <= 400 batch chunks with serverId + serverName
-    for (let i = 0; i < streamEntries.length; i += FIRESTORE_BATCH_LIMIT) {
-      const chunk = streamEntries.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      const batch = writeBatch(db);
-      for (const entry of chunk) {
-        const baseScore = 70 + QUALITY_RANK[entry.item.quality] * 7;
-        batch.set(
-          doc(db, STREAMS_COL, entry.id),
-          {
-            id: entry.id,
-            channelId: entry.channelId,
-            serverId: server.id,
-            serverName: cleanServerName,
-            streamUrl: entry.item.streamUrl.slice(0, MAX_LEN.url),
-            rawTitle: entry.item.rawTitle.slice(0, 200),
-            quality: entry.item.quality,
-            priorityScore: Math.min(100, baseScore),
-            isHealthy: true,
-            failCount: 0,
-            tempDisabledUntil: null,
-            lastError: null,
-            lastCheckedAt: nowIso,
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
+  const user = auth.currentUser;
+  if (!user) throw new Error('يجب تسجيل الدخول أولاً لنشر ملف قمر سات.');
+  const token = await user.getIdToken();
 
-    // 3. Update server sync status
-    await updateDoc(doc(db, SERVERS_COL, server.id), {
-      lastSyncAt: nowIso,
-      lastStatus: 'online',
-      lastError: null,
-      channelCount: streamEntries.length,
-      updatedAt: serverTimestamp(),
-    });
+  const res = await fetch('/api/qamar-sat/publish', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      publicManifest: params.manifest,
+      protectedCredentials: params.protectedCredentials,
+    }),
+  });
 
-    return {
-      channelsCount: channelList.length,
-      streamsCount: streamEntries.length,
-    };
-  } catch (err) {
-    await updateDoc(doc(db, SERVERS_COL, server.id), {
-      lastStatus: 'error',
-      lastError:
-        err instanceof Error ? err.message.slice(0, 480) : 'فشل المزامنة',
-      updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
-    handleFirestoreError(err, OperationType.WRITE, SERVERS_COL);
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    version?: number;
+    updatedAt?: string;
+    byteLength?: number;
+    endpointPath?: string;
+    credentialsEncrypted?: boolean;
+  };
+
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || 'تعذر نشر ملف قمر سات على الخادم.');
   }
+
+  const endpointPath = data.endpointPath || '/api/qamar-sat.json';
+  const fullUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${endpointPath}`
+      : endpointPath;
+
+  await markCatalogPublished({
+    version: params.manifest.version,
+    publishedUrl: fullUrl,
+  });
+
+  return {
+    version: data.version ?? params.manifest.version,
+    updatedAt: data.updatedAt ?? params.manifest.updatedAt,
+    endpointPath,
+    fullUrl,
+    byteLength: data.byteLength ?? validation.byteLength,
+    credentialsEncrypted: Boolean(data.credentialsEncrypted),
+  };
 }
 
-export async function syncVodItemsToFirestore(params: {
-  server: ServerRecord;
-  items: ParsedVodItem[];
-  maxImport?: number;
-}): Promise<number> {
-  const { server, items, maxImport = 5000 } = params;
-  if (items.length === 0) return 0;
-
-  const bounded = items.slice(0, maxImport);
-  const cleanServerName = server.name.trim().slice(0, MAX_LEN.name) || server.id;
-  const vodMap = new Map<string, { id: string; item: ParsedVodItem }>();
-
-  for (const item of bounded) {
-    const id = makeVodId(server.id, item.streamUrl).slice(0, MAX_LEN.id);
-    if (!vodMap.has(id)) {
-      vodMap.set(id, { id, item });
+export async function fetchEncryptedCredentialsBackup(): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('يجب تسجيل الدخول أولاً.');
+  const token = await user.getIdToken();
+  const res = await fetch('/api/qamar-sat/encrypted-bundle', {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = 'تعذر تحميل الحزمة المشفرة من الخادم.';
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep default
     }
+    throw new Error(msg);
   }
-
-  const entries = Array.from(vodMap.values());
-  try {
-    for (let i = 0; i < entries.length; i += FIRESTORE_BATCH_LIMIT) {
-      const chunk = entries.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      const batch = writeBatch(db);
-      for (const entry of chunk) {
-        batch.set(
-          doc(db, VOD_COL, entry.id),
-          {
-            id: entry.id,
-            serverId: server.id,
-            serverName: cleanServerName,
-            name: entry.item.name.trim().slice(0, 200),
-            category: (entry.item.category || 'أفلام ومكتبة').slice(
-              0,
-              MAX_LEN.category
-            ),
-            logoUrl: (entry.item.logoUrl || '').slice(0, MAX_LEN.url),
-            streamUrl: entry.item.streamUrl.slice(0, MAX_LEN.url),
-            containerExtension: (entry.item.containerExtension || 'mp4').slice(
-              0,
-              20
-            ),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-    }
-    return entries.length;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, VOD_COL);
-  }
+  const verified = serializeVerifiedJson(JSON.parse(text), true);
+  return verified.jsonString;
 }
 
-export async function markServerSyncError(
-  serverId: string,
-  errorMsg: string
-): Promise<void> {
-  const path = `${SERVERS_COL}/${serverId}`;
-  try {
-    await updateDoc(doc(db, SERVERS_COL, serverId), {
-      lastStatus: 'error',
-      lastError: errorMsg.slice(0, MAX_LEN.reason),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
-}
